@@ -114,6 +114,9 @@ public:
 		attempts++;
 		setHeld(pl, false);
 		holdLeft = 0.f;
+		pendingOrbKey = 0;
+		pendingOrbObjectID = 0;
+		pendingOrbAge = 99.f;
 		sinceClick = 9.f;
 		haveLastX = false;
 		retarget = 0.f;
@@ -353,7 +356,7 @@ private:
 			if (it->r.r > cx - 30.f) planNear.push_back(&*it);
 		}
 
-		float impulse = jumpV;
+		float impulse = p->m_isRobot ? robotVelocityForHold(robotHoldAt(0)) : jumpV;
 		if (orb->m_objectID == 141) impulse *= 0.80f; // pink: shorter hop
 		else if (orb->m_objectID == 1022) impulse *= 1.25f; // red: stronger hop
 
@@ -376,7 +379,7 @@ private:
 			// Skip decorative/no-touch rings, spawn-only rings, disabled rings,
 			// custom group activators, and rings already activated by P1.
 			if (orb->m_isNoTouch || orb->m_isDisabled || orb->m_isSpawnOnly ||
-				orb->m_activateGroup || orb->m_targetGroupID > 0)
+				orb->m_claimTouch || orb->m_activateGroup || orb->m_targetGroupID > 0)
 				continue;
 			if (orb->hasBeenActivatedByPlayer(p)) continue;
 
