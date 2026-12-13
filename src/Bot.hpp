@@ -253,16 +253,16 @@ private:
 	}
 
 	float pickTargetY(float px, float py, float win) {
-		std::vector<const Obstacle*> near;
+		std::vector<const Obstacle*> nearObs;
 		auto it = std::lower_bound(obs.begin(), obs.end(), px - 40.f,
 			[](const Obstacle& o, float x) { return o.r.origin.x < x; });
-		for (; it != obs.end() && it->r.getMinX() <= px + win; ++it) near.push_back(&*it);
+		for (; it != obs.end() && it->r.getMinX() <= px + win; ++it) nearObs.push_back(&*it);
 
 		const float hh = 18.f;
 		float best = py, bestCost = 1e9f;
 		for (float c = py - 200.f; c <= py + 200.f; c += 10.f) {
 			bool free = true;
-			for (auto o : near) {
+			for (auto o : nearObs) {
 				float extra = pad.count(o->key) ? pad[o->key] : 0.f;
 				if (o->r.getMaxX() > px - 15.f &&
 					o->r.getMinY() < c + hh + extra && o->r.getMaxY() > c - hh - extra) {
