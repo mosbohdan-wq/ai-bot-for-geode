@@ -45,7 +45,7 @@ public:
 
 	bool enabled = false;
 	int skill = 25;
-	int maxCPS = 20; // max clicks per second (3..20)
+	int maxCPS = 20; // max clicks per second (3..60)
 	int attempts = 0;
 	float bestPercent = 0.f;
 	bool beaten = false;
@@ -87,7 +87,7 @@ public:
 			skill = std::clamp((int)std::round(oldSkill * 2.5f), 0, 50);
 			Mod::get()->setSavedValue<int>("skill50", skill);
 		}
-		maxCPS = std::clamp(Mod::get()->getSavedValue<int>("maxcps", 20), 3, 20);
+		maxCPS = std::clamp(Mod::get()->getSavedValue<int>("maxcps", 20), 3, 60);
 
 		for (auto o : CCArrayExt<GameObject*>(pl->m_objects)) {
 			auto type = o->m_objectType;
