@@ -45,6 +45,7 @@ public:
 
 	bool enabled = false;
 	int skill = 10;
+	int maxCPS = 20; // max clicks per second (3..20)
 	int attempts = 0;
 	float bestPercent = 0.f;
 	bool beaten = false;
@@ -69,6 +70,7 @@ public:
 		beaten = false;
 		levelID = pl->m_level->m_levelID.value();
 		skill = Mod::get()->getSavedValue<int>("skill", 10);
+		maxCPS = std::clamp(Mod::get()->getSavedValue<int>("maxcps", 20), 3, 20);
 
 		for (auto o : CCArrayExt<GameObject*>(pl->m_objects)) {
 			auto type = o->m_objectType;
@@ -176,6 +178,7 @@ public:
 		lastX = px;
 		haveLastX = true;
 		sinceClick += dt;
+		sincePress += dt;
 
 		trackJump(p, dt);
 
@@ -185,6 +188,7 @@ public:
 		}
 
 		if (p->m_isShip || p->m_isBird || p->m_isDart) {
+			calibrateFly(p, dt);
 			flyControl(pl, p, px, py, dt);
 		} else {
 			jumpControl(pl, p, dt);
@@ -206,7 +210,7 @@ private:
 	std::unordered_map<int, int> streak, lastDir;
 	bool held = false, haveLastX = false, haveSpeed = false;
 	bool windowOpen = false, tracking = false;
-	float holdLeft = 0.f, sinceClick = 9.f, lastX = 0.f, retarget = 0.f, targetY = 0.f;
+	float holdLeft = 0.f, sinceClick = 9.f, sincePress = 9.f, lastX = 0.f, retarget = 0.f, targetY = 0.f;
 	float speed = 311.f, elapsed = 0.f;
 	float jumpV = 11.18f, grav = 0.958f; // self-calibrating cube physics (per 60Hz frame)
 	float jStartY = 0.f, jPeak = 0.f, jFrames = 0.f;
@@ -217,15 +221,21 @@ private:
 	float t() const { return skill / 20.f; }
 	static int keyOf(float x, float y) { return (int)x * 31 + (int)y; }
 
-	void setHeld(PlayLayer* pl, bool down) {
-		if (down == held) return;
+	bool canPress() const { return sincePress >= 1.f / (float)maxCPS; }
+
+	// releasing is always allowed; pressing obeys the clicks-per-second limit
+	bool setHeld(PlayLayer* pl, bool down) {
+		if (down == held) return true;
+		if (down && !canPress()) return false;
 		pl->handleButton(down, 1, true);
-		if (!down) holdLeft = 0.f;
+		if (down) sincePress = 0.f;
+		else holdLeft = 0.f;
 		held = down;
+		return true;
 	}
 
 	void click(PlayLayer* pl, float holdTime) {
-		setHeld(pl, true);
+		if (!setHeld(pl, true)) return;
 		holdLeft = holdTime;
 		sinceClick = 0.f;
 	}
@@ -316,6 +326,7 @@ private:
 	void jumpControl(PlayLayer* pl, PlayerObject* p, float dt) {
 		if (!p->m_isOnGround) { windowOpen = false; return; }
 		if (sinceClick < lerp(0.25f, 0.f, t())) return;
+		if (!canPress()) return; // clicks-per-second limit
 
 		CCRect pr = p->getObjectRect();
 		float cx = pr.getMidX(), cy = pr.getMidY();
@@ -383,52 +394,171 @@ private:
 		if (last == 0 || elapsed + shift >= (float)last) doJump();
 	}
 
-	// ship / ufo / wave
+	// ================= ship / ufo / wave =================
+	// The bot predicts its own flight: for ~25 possible target heights it
+	// simulates the next 0.75 s (with its click limit) and flies to the
+	// height where it survives and stays farthest from walls and spikes.
+	// Ship/UFO acceleration is measured live, so it adapts to the game.
+
+	enum FlyMode { F_SHIP = 0, F_UFO = 1, F_WAVE = 2 };
+	static constexpr int FLY_H = 45; // frames planned ahead
+
+	std::vector<float> planPad;
+	float aUp = 0.6f, aDown = -0.45f, vmax = 6.f, ufoImp = 8.f, lastVy = 0.f;
+	bool haveVy = false, prevHeld = false, justClicked = false;
+
+	void calibrateFly(PlayerObject* p, float dt) {
+		if (p->m_isDart) { haveVy = false; return; }
+		float vy = (float)p->m_yVelocity;
+		if (justClicked) {
+			if (p->m_isBird && vy > 1.f) ufoImp = lerp(ufoImp, vy, 0.3f);
+			justClicked = false;
+			lastVy = vy; haveVy = true; prevHeld = held;
+			return;
+		}
+		vmax = std::clamp(std::max(vmax, std::abs(vy)), 4.f, 16.f);
+		if (haveVy && prevHeld == held && !p->m_isOnGround) {
+			float a = (vy - lastVy) / (dt * 60.f);
+			if (std::abs(vy) < vmax * 0.92f && std::abs(a) < 2.f && std::abs(a) > 0.05f) {
+				if (p->m_isShip && held) aUp = lerp(aUp, std::clamp(a, 0.1f, 2.f), 0.05f);
+				else if (!held) aDown = lerp(aDown, std::clamp(a, -2.f, -0.1f), 0.05f);
+			}
+		}
+		lastVy = vy; haveVy = true; prevHeld = held;
+	}
+
+	// should the button be down right now to head for height c?
+	bool flyWant(int mode, float y, float vy, float c, float dead, bool heldSim,
+		int sinceP, int minGap) const {
+		bool want;
+		if (mode == F_WAVE) {
+			want = y < c;
+		} else if (mode == F_SHIP) {
+			float stop = vy > 0.f ? (vy * vy) / (2.f * -aDown) : -(vy * vy) / (2.f * aUp);
+			want = (y + stop) < c - dead * 0.3f;
+		} else {
+			want = (vy <= 1.f && y + vy * 3.f < c - dead * 0.3f);
+		}
+		if (want && !heldSim && sinceP < minGap) want = false; // clicks-per-second limit
+		return want;
+	}
+
+	static Box grow(const Box& b, float e) { return {b.l - e, b.r + e, b.b - e, b.t + e}; }
+
+	// lower is better; >= 1e4 means "crashes"
+	float simFly(int mode, float x0, float y0, float vy0, bool held0, float c,
+		float HS, float vxf, float dead) const {
+		float x = x0, y = y0, vy = vy0, cost = 0.f;
+		bool h = held0;
+		int sinceP = (int)(sincePress * 60.f);
+		int minGap = std::max(1, (int)std::ceil(60.f / (float)maxCPS));
+		float HH = (mode == F_WAVE) ? 4.f : HAZ_PLAYER_HALF - 1.f;
+		float hs = (mode == F_WAVE) ? 7.f : HS;
+
+		for (int f = 0; f < FLY_H; f++) {
+			bool want = flyWant(mode, y, vy, c, dead, mode == F_UFO ? false : h, sinceP, minGap);
+			if (mode == F_WAVE) {
+				if (want && !h) sinceP = 0; else sinceP++;
+				h = want;
+				y += want ? vxf : -vxf;
+			} else if (mode == F_SHIP) {
+				if (want && !h) sinceP = 0; else sinceP++;
+				h = want;
+				vy += want ? aUp : aDown;
+				vy = std::clamp(vy, -vmax, vmax);
+				y += vy;
+			} else {
+				if (want) { vy = ufoImp; sinceP = 0; }
+				else { vy += aDown; sinceP++; }
+				vy = std::clamp(vy, -vmax, vmax);
+				y += vy;
+			}
+			x += vxf;
+
+			for (size_t i = 0; i < planNear.size(); i++) {
+				auto o = planNear[i];
+				float pd = planPad[i];
+				if (o->hazard) {
+					Box hz{x - HH, x + HH, y - HH, y + HH};
+					if (boxHit(hz, grow(o->inner, pd))) return 1e5f - f * 100.f + cost;
+					continue;
+				}
+				Box rr = grow(o->r, pd * 0.5f);
+				Box pb{x - hs, x + hs, y - hs, y + hs};
+				if (boxHit(pb, rr)) {
+					float penX = std::min(x + hs - rr.l, rr.r - (x - hs));
+					float pyTop = rr.t - (y - hs);
+					float pyBot = (y + hs) - rr.b;
+					float penY = std::min(pyTop, pyBot);
+					if (penY <= penX + 0.001f) { // touched top/bottom: slide, don't die
+						if (pyTop < pyBot) { y = rr.t + hs; if (vy < 0.f) vy = 0.f; }
+						else { y = rr.b - hs; if (vy > 0.f) vy = 0.f; }
+					} else {
+						return 1e5f - f * 100.f + cost; // hit a wall
+					}
+				}
+				// prefer staying away from things
+				if (x > rr.l - hs - 10.f && x < rr.r + hs + 10.f) {
+					float gap = std::max(rr.b - (y + hs), (y - hs) - rr.t);
+					if (gap < 20.f) {
+						float g = std::max(gap, 0.f);
+						cost += (20.f - g) * (20.f - g) * 0.005f;
+					}
+				}
+			}
+		}
+		return cost;
+	}
+
 	void flyControl(PlayLayer* pl, PlayerObject* p, float px, float py, float dt) {
+		int mode = p->m_isDart ? F_WAVE : (p->m_isBird ? F_UFO : F_SHIP);
+		CCRect pr = p->getObjectRect();
+		float HS = std::clamp(pr.size.width * 0.5f - 4.f, 6.f, 14.f);
+		float vxf = speed / 60.f;
+		float vy = (float)p->m_yVelocity;
+		float dead = lerp(18.f, 3.f, t());
+
 		retarget -= dt;
 		if (retarget <= 0.f) {
 			retarget = lerp(0.25f, 0.02f, t());
-			float win = speed * lerp(0.35f, 0.7f, t());
-			targetY = pickTargetY(px, py, win);
-			float sigma = lerp(25.f, 0.f, t());
-			if (sigma > 0.f) targetY += std::normal_distribution<float>(0.f, sigma)(rng);
-		}
-		float dead = lerp(18.f, 3.f, t());
 
-		if (p->m_isBird) {
-			if (py < targetY - dead && sinceClick > 0.12f) click(pl, 0.05f);
-		} else {
-			if (py < targetY - dead) setHeld(pl, true);
-			else if (py > targetY + dead) setHeld(pl, false);
-		}
-	}
-
-	float pickTargetY(float px, float py, float win) {
-		std::vector<const Obstacle*> nearObs;
-		auto it = std::lower_bound(obs.begin(), obs.end(), px - 200.f,
-			[](const Obstacle& o, float x) { return o.r.l < x; });
-		for (; it != obs.end() && it->r.l <= px + win; ++it) {
-			if (it->r.r > px - 15.f) nearObs.push_back(&*it);
-		}
-
-		const float hh = 18.f;
-		float best = py, bestCost = 1e9f;
-		for (float c = py - 200.f; c <= py + 200.f; c += 10.f) {
-			bool free = true;
-			for (auto o : nearObs) {
-				float extra = pad.count(o->key) ? pad[o->key] : 0.f;
-				if (o->r.b < c + hh + extra && o->r.t > c - hh - extra) {
-					free = false;
-					break;
+			float look = std::min(lerp(150.f, 650.f, t()), vxf * FLY_H + 60.f);
+			planNear.clear();
+			planPad.clear();
+			auto it = std::lower_bound(obs.begin(), obs.end(), px - 200.f,
+				[](const Obstacle& o, float x) { return o.r.l < x; });
+			for (; it != obs.end() && it->r.l <= px + HS + look; ++it) {
+				if (it->r.r > px - 40.f) {
+					planNear.push_back(&*it);
+					planPad.push_back(pad.count(it->key) ? pad[it->key] : 0.f);
 				}
 			}
-			float cost = std::abs(c - py);
-			if (free && cost < bestCost) {
-				bestCost = cost;
-				best = c;
-			}
+
+			float bestC = py, bestCost = 1e9f;
+			auto tryC = [&](float c, float bonus) {
+				float cost = simFly(mode, px, py, vy, held, c, HS, vxf, dead)
+					+ std::abs(c - py) * 0.01f - bonus;
+				if (cost < bestCost) { bestCost = cost; bestC = c; }
+			};
+			for (int k = -12; k <= 12; k++) tryC(py + k * 15.f, 0.f);
+			tryC(targetY, 0.5f); // small preference for the old target (less jitter)
+
+			float sigma = lerp(25.f, 0.f, t());
+			targetY = bestC;
+			if (sigma > 0.f) targetY += std::normal_distribution<float>(0.f, sigma)(rng);
 		}
-		return best;
+
+		int sinceP = (int)(sincePress * 60.f);
+		int minGap = std::max(1, (int)std::ceil(60.f / (float)maxCPS));
+		bool want = flyWant(mode, py, vy, targetY, dead, mode == F_UFO ? false : held, sinceP, minGap);
+		if (mode == F_UFO) {
+			if (want && sinceClick > 0.04f) {
+				justClicked = true;
+				click(pl, 0.05f);
+			}
+		} else {
+			setHeld(pl, want);
+		}
 	}
 
 	// ---------- saving what it learned ----------
@@ -439,6 +569,7 @@ private:
 		for (auto& [k, v] : pad) s << "p:" << k << ":" << v << ";";
 		Mod::get()->setSavedValue<std::string>(fmt::format("brain2_{}", levelID), s.str());
 		Mod::get()->setSavedValue<int>("skill", skill);
+		Mod::get()->setSavedValue<int>("maxcps", maxCPS);
 	}
 
 	void loadBrain() {
