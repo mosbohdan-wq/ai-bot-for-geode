@@ -36,10 +36,10 @@ protected:
 		m_cpsLabel = addText("", "bigFont.fnt", 0.5f, {cx, h - 135});
 		auto cpsSlider = Slider::create(this, menu_selector(BotPopup::onCps), 0.8f);
 		cpsSlider->setPosition({cx, h - 160});
-		cpsSlider->setValue((bot.maxCPS - 3) / 17.f);
+		cpsSlider->setValue((bot.maxCPS - 3) / 57.f);
 		m_mainLayer->addChild(cpsSlider);
 		addText("3", "goldFont.fnt", 0.5f, {cx - 80, h - 180});
-		addText("20", "goldFont.fnt", 0.5f, {cx + 80, h - 180});
+		addText("60", "goldFont.fnt", 0.5f, {cx + 80, h - 180});
 
 		// --- on/off + reset ---
 		auto toggler = CCMenuItemToggler::createWithStandardSprites(
@@ -69,7 +69,7 @@ protected:
 	void refresh() {
 		auto& bot = Bot::get();
 		m_skillLabel->setString(fmt::format("Skill {} - {}", bot.skill, Bot::tierName(bot.skill)).c_str());
-		m_cpsLabel->setString(fmt::format("Max clicks per second: {}", bot.maxCPS).c_str());
+		m_cpsLabel->setString(fmt::format("Max clicks per second (3-60): {}", bot.maxCPS).c_str());
 		m_statsLabel->setString(fmt::format("Attempts: {}   Best: {:.0f}%   {}",
 			bot.attempts, bot.bestPercent, bot.beaten ? "BEATEN!" : "").c_str());
 	}
@@ -83,7 +83,7 @@ protected:
 
 	void onCps(CCObject* sender) {
 		float v = static_cast<SliderThumb*>(sender)->getValue();
-		Bot::get().maxCPS = std::clamp((int)std::round(3.f + v * 17.f), 3, 20);
+		Bot::get().maxCPS = std::clamp((int)std::round(3.f + v * 57.f), 3, 60);
 		Mod::get()->setSavedValue<int>("maxcps", Bot::get().maxCPS);
 		refresh();
 	}
