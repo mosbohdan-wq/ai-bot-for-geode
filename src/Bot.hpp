@@ -101,6 +101,8 @@ public:
 		portals.clear();
 		moveTriggers.clear();
 		rotateTriggers.clear();
+		enterMoveTriggers.clear();
+		enterRotateTriggers.clear();
 		detectedMoveTriggers = 0;
 		detectedRotateTriggers = 0;
 		hiddenCollisionObjects = 0;
@@ -128,6 +130,17 @@ public:
 					rotateTriggers.push_back(effect);
 					detectedRotateTriggers++;
 				}
+			}
+
+			// 2.2 Area Move/Rotate (3006/3007) and Enter Move/Rotate
+			// (3017/3018) are EnterEffectObject subclasses, not classic
+			// EffectGameObject triggers. Read their own movement fields.
+			if (o->m_objectID == 3006 || o->m_objectID == 3017) {
+				enterMoveTriggers.push_back(static_cast<EnterEffectObject*>(o));
+				detectedMoveTriggers++;
+			} else if (o->m_objectID == 3007 || o->m_objectID == 3018) {
+				enterRotateTriggers.push_back(static_cast<EnterEffectObject*>(o));
+				detectedRotateTriggers++;
 			}
 		}
 
@@ -165,6 +178,45 @@ public:
 			// A rotating group's full possible sweep is covered by a conservative
 			// displacement bound around its centre group (or its own centre).
 			for (auto* trigger : rotateTriggers) {
+				if (!trigger || trigger->m_targetGroupID <= 0 ||
+					!o->belongsToGroup(trigger->m_targetGroupID)) continue;
+				float halfW = (base.r - base.l) * 0.5f;
+				float halfH = (base.t - base.b) * 0.5f;
+				float halfDiagonal = std::sqrt(halfW * halfW + halfH * halfH);
+				float radius = halfDiagonal;
+				bool foundCenter = false;
+				if (trigger->m_centerGroupID > 0) {
+					for (auto* centerObject : allObjects) {
+						if (!centerObject->belongsToGroup(trigger->m_centerGroupID)) continue;
+						auto center = centerObject->getPosition();
+						auto objectCenter = o->getPosition();
+						float dx = objectCenter.x - center.x;
+						float dy = objectCenter.y - center.y;
+						radius = std::sqrt(dx * dx + dy * dy) + halfDiagonal;
+						foundCenter = true;
+						break;
+					}
+				}
+				ob.dynamicPad = std::max(ob.dynamicPad,
+					foundCenter ? 2.f * radius : 2.f * halfDiagonal);
+			}
+
+			// Area/Enter triggers also change a target group's live collision
+			// geometry. Move fields describe maximum offsets; if target-following
+			// or relative motion makes the extent ambiguous, reserve a wider zone.
+			for (auto* trigger : enterMoveTriggers) {
+				if (!trigger || trigger->m_targetGroupID <= 0 ||
+					!o->belongsToGroup(trigger->m_targetGroupID)) continue;
+				float dx = (float)trigger->m_moveX;
+				float dy = (float)trigger->m_moveY;
+				float move = std::max(std::abs((float)trigger->m_moveDistance),
+					std::sqrt(dx * dx + dy * dy));
+				if (trigger->m_relative || trigger->m_startAngle)
+					move = std::max(move, 180.f);
+				ob.dynamicPad += move;
+			}
+
+			for (auto* trigger : enterRotateTriggers) {
 				if (!trigger || trigger->m_targetGroupID <= 0 ||
 					!o->belongsToGroup(trigger->m_targetGroupID)) continue;
 				float halfW = (base.r - base.l) * 0.5f;
@@ -355,6 +407,7 @@ private:
 	std::vector<const Obstacle*> planNear;
 	std::vector<PortalInfo> portals;
 	std::vector<EffectGameObject*> moveTriggers, rotateTriggers;
+	std::vector<EnterEffectObject*> enterMoveTriggers, enterRotateTriggers;
 	int detectedMoveTriggers = 0, detectedRotateTriggers = 0, hiddenCollisionObjects = 0;
 	std::unordered_map<int, float> bias;   // grp -> shift in frames (+ = click earlier)
 	std::unordered_map<int, float> pad;    // key -> extra clearance (flying)
