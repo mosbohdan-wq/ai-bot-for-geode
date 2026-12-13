@@ -33,8 +33,8 @@ struct Obstacle {
  * Learning: when it dies on an obstacle it shifts its timing for that spot
  * earlier or later (steps get bigger if it keeps failing the same way).
  *
- * Skill 0..20: vision distance, timing noise, forgetting jumps, click speed,
- * learning rate and memory.
+ * Skill 0..50: planning distance, timing consistency, learning rate and memory.
+ * Higher skill evaluates more future frames and aims for the middle of safe windows.
  */
 class Bot {
 public:
@@ -44,19 +44,20 @@ public:
 	}
 
 	bool enabled = false;
-	int skill = 10;
+	int skill = 25;
 	int maxCPS = 20; // max clicks per second (3..20)
 	int attempts = 0;
 	float bestPercent = 0.f;
 	bool beaten = false;
 
 	static const char* tierName(int s) {
-		if (s <= 2) return "Noob";
-		if (s <= 6) return "Casual";
-		if (s <= 10) return "Decent";
-		if (s <= 14) return "Good";
-		if (s <= 19) return "Expert";
-		return "Perfect";
+		if (s <= 5) return "Noob";
+		if (s <= 14) return "Casual";
+		if (s <= 24) return "Decent";
+		if (s <= 34) return "Good";
+		if (s <= 44) return "Expert";
+		if (s < 50) return "Master";
+		return "Legendary";
 	}
 
 	// ---------- level lifecycle ----------
@@ -73,7 +74,15 @@ public:
 		bestPercent = 0.f;
 		beaten = false;
 		levelID = pl->m_level->m_levelID.value();
-		skill = Mod::get()->getSavedValue<int>("skill", 10);
+		// Migrate the old 0..20 setting to the new 0..50 scale once.
+		int savedSkill = Mod::get()->getSavedValue<int>("skill50", -1);
+		if (savedSkill >= 0) {
+			skill = std::clamp(savedSkill, 0, 50);
+		} else {
+			int oldSkill = std::clamp(Mod::get()->getSavedValue<int>("skill", 10), 0, 20);
+			skill = std::clamp((int)std::round(oldSkill * 2.5f), 0, 50);
+			Mod::get()->setSavedValue<int>("skill50", skill);
+		}
 		maxCPS = std::clamp(Mod::get()->getSavedValue<int>("maxcps", 20), 3, 20);
 
 		for (auto o : CCArrayExt<GameObject*>(pl->m_objects)) {
@@ -206,7 +215,7 @@ private:
 	// tunables
 	static constexpr float HAZ_SCALE = 0.6f;       // real spike hitbox vs. its picture
 	static constexpr float HAZ_PLAYER_HALF = 10.f; // player hitbox vs. hazards
-	static constexpr int HORIZON = 70;             // frames (60/s) it plans ahead
+	int planningHorizon() const { return 70 + (int)std::round(t() * 20.f); } // 70..90 frames
 
 	std::vector<Obstacle> obs;
 	std::vector<const Obstacle*> planNear;
@@ -225,7 +234,7 @@ private:
 	std::mt19937 rng{std::random_device{}()};
 
 	static float lerp(float a, float b, float t) { return a + (b - a) * std::clamp(t, 0.f, 1.f); }
-	float t() const { return skill / 20.f; }
+	float t() const { return std::clamp(skill / 50.f, 0.f, 1.f); }
 	static int keyOf(float x, float y) { return (int)x * 31 + (int)y; }
 
 	bool canPress() const { return sincePress >= 1.f / (float)maxCPS; }
@@ -292,14 +301,15 @@ private:
 	int walkFrames(float cx, float cy, float HS, float vxf, int& blockerGrp) const {
 		float x = cx, snap = 0.f;
 		const Obstacle* k = nullptr;
-		for (int i = 0; i < HORIZON; i++) {
+		const int horizon = planningHorizon();
+		for (int i = 0; i < horizon; i++) {
 			x += vxf;
 			if (check(x, cy, cy - HS, 0.f, false, HS, &k, snap) == 1) {
 				blockerGrp = k ? k->grp : 0;
 				return i;
 			}
 		}
-		return HORIZON;
+		return planningHorizon();
 	}
 
 	// would a jump started after tWait frames of walking be survived?
@@ -339,7 +349,7 @@ private:
 		float cx = pr.getMidX(), cy = pr.getMidY();
 		float HS = std::clamp(pr.size.width * 0.5f - 2.f, 8.f, 20.f);
 		float vxf = speed / 60.f;
-		float look = lerp(150.f, 650.f, t());
+		float look = lerp(150.f, 850.f, t());
 
 		planNear.clear();
 		auto it = std::lower_bound(obs.begin(), obs.end(), cx - 200.f,
@@ -350,7 +360,7 @@ private:
 
 		int grp = 0;
 		int W = walkFrames(cx, cy, HS, vxf, grp);
-		if (W >= HORIZON) { windowOpen = false; return; }
+		if (W >= planningHorizon()) { windowOpen = false; return; }
 
 		auto doJump = [&]() {
 			click(pl, p->m_isRobot ? 0.2f : 0.06f);
@@ -397,8 +407,10 @@ private:
 		}
 		float shift = bias[grp] + jitter[grp];
 
-		// click in the middle of the window (shifted by what it learned)
-		if (last == 0 || elapsed + shift >= (float)last) doJump();
+		// Low skill tends to wait later in the safe window; high skill aims
+		// closer to its center, leaving room for small physics/timing errors.
+		float safePoint = lerp((float)last * 0.85f, (float)last * 0.5f, t());
+		if (last == 0 || elapsed + shift >= safePoint) doJump();
 	}
 
 	// ================= ship / ufo / wave =================
@@ -408,7 +420,7 @@ private:
 	// Ship/UFO acceleration is measured live, so it adapts to the game.
 
 	enum FlyMode { F_SHIP = 0, F_UFO = 1, F_WAVE = 2 };
-	static constexpr int FLY_H = 45; // frames planned ahead
+	int flyHorizon() const { return 45 + (int)std::round(t() * 15.f); } // 45..60 frames
 
 	std::vector<float> planPad;
 	float aUp = 0.6f, aDown = -0.45f, vmax = 6.f, ufoImp = 8.f, lastVy = 0.f;
@@ -462,7 +474,8 @@ private:
 		float HH = (mode == F_WAVE) ? 4.f : HAZ_PLAYER_HALF - 1.f;
 		float hs = (mode == F_WAVE) ? 7.f : HS;
 
-		for (int f = 0; f < FLY_H; f++) {
+		const int horizon = flyHorizon();
+		for (int f = 0; f < horizon; f++) {
 			bool want = flyWant(mode, y, vy, c, dead, mode == F_UFO ? false : h, sinceP, minGap);
 			if (mode == F_WAVE) {
 				if (want && !h) sinceP = 0; else sinceP++;
@@ -529,7 +542,7 @@ private:
 		if (retarget <= 0.f) {
 			retarget = lerp(0.25f, 0.02f, t());
 
-			float look = std::min(lerp(150.f, 650.f, t()), vxf * FLY_H + 60.f);
+			float look = std::min(lerp(150.f, 850.f, t()), vxf * flyHorizon() + 60.f);
 			planNear.clear();
 			planPad.clear();
 			auto it = std::lower_bound(obs.begin(), obs.end(), px - 200.f,
@@ -577,7 +590,7 @@ private:
 		for (auto& [k, v] : streak) s << "s:" << k << ":" << v << ";";
 		for (auto& [k, v] : lastDir) s << "d:" << k << ":" << v << ";";
 		Mod::get()->setSavedValue<std::string>(fmt::format("brain2_{}", levelID), s.str());
-		Mod::get()->setSavedValue<int>("skill", skill);
+		Mod::get()->setSavedValue<int>("skill50", skill);
 		Mod::get()->setSavedValue<int>("maxcps", maxCPS);
 	}
 
