@@ -103,6 +103,7 @@ public:
 		}
 		std::sort(obs.begin(), obs.end(), [](auto& a, auto& b) { return a.r.l < b.r.l; });
 		loadBrain();
+		loadRobotModel();
 	}
 
 	void onReset(PlayLayer* pl) {
@@ -225,7 +226,11 @@ private:
 	std::unordered_map<int, bool> skipped; // per attempt
 	std::unordered_map<int, int> streak, lastDir;
 	bool held = false, haveLastX = false, haveSpeed = false;
-	bool windowOpen = false, tracking = false;
+	bool windowOpen = false, tracking = false, trackingRobot = false;
+	float trackingHold = 0.f, plannedRobotHold = 0.15f;
+	static constexpr int ROBOT_HOLD_COUNT = 5;
+	float robotJumpV[ROBOT_HOLD_COUNT] = {};
+	bool robotJumpSeen[ROBOT_HOLD_COUNT] = {};
 	float holdLeft = 0.f, sinceClick = 9.f, sincePress = 9.f, lastX = 0.f, retarget = 0.f, targetY = 0.f;
 	float speed = 311.f, elapsed = 0.f;
 	float jumpV = 11.18f, grav = 0.958f; // self-calibrating cube physics (per 60Hz frame)
@@ -236,6 +241,46 @@ private:
 	static float lerp(float a, float b, float t) { return a + (b - a) * std::clamp(t, 0.f, 1.f); }
 	float t() const { return std::clamp(skill / 50.f, 0.f, 1.f); }
 	static int keyOf(float x, float y) { return (int)x * 31 + (int)y; }
+
+	float robotHoldAt(int i) const {
+		static constexpr float holds[ROBOT_HOLD_COUNT] = {0.04f, 0.08f, 0.14f, 0.22f, 0.34f};
+		return holds[std::clamp(i, 0, ROBOT_HOLD_COUNT - 1)];
+	}
+
+	int robotHoldIndex(float hold) const {
+		int best = 0;
+		for (int i = 1; i < ROBOT_HOLD_COUNT; i++)
+			if (std::abs(robotHoldAt(i) - hold) < std::abs(robotHoldAt(best) - hold)) best = i;
+		return best;
+	}
+
+	float robotVelocityForHold(float hold) const {
+		int i = robotHoldIndex(hold);
+		float normalized = std::clamp((hold - 0.04f) / 0.30f, 0.f, 1.f);
+		// A conservative starting curve; measured jumps replace these estimates.
+		float estimate = jumpV * (0.84f + 0.32f * std::pow(normalized, 0.8f));
+		return robotJumpSeen[i] ? robotJumpV[i] : estimate;
+	}
+
+	void loadRobotModel() {
+		auto data = Mod::get()->getSavedValue<std::string>("robot_model_v1", "");
+		std::stringstream ss(data);
+		std::string item;
+		while (std::getline(ss, item, ';')) {
+			int i = -1; float v = 0.f;
+			if (sscanf(item.c_str(), "%d:%f", &i, &v) == 2 && i >= 0 && i < ROBOT_HOLD_COUNT && v > 1.f && v < 30.f) {
+				robotJumpV[i] = v;
+				robotJumpSeen[i] = true;
+			}
+		}
+	}
+
+	void saveRobotModel() {
+		std::ostringstream s;
+		for (int i = 0; i < ROBOT_HOLD_COUNT; i++)
+			if (robotJumpSeen[i]) s << i << ":" << robotJumpV[i] << ";";
+		Mod::get()->setSavedValue<std::string>("robot_model_v1", s.str());
+	}
 
 	bool canPress() const { return sincePress >= 1.f / (float)maxCPS; }
 
@@ -263,13 +308,26 @@ private:
 		jFrames += dt * 60.f;
 		jPeak = std::max(jPeak, y - jStartY);
 		if (p->m_isOnGround && jFrames > 3.f) {
-			if (std::abs(y - jStartY) < 2.f && jPeak > 20.f && jFrames > 10.f && jFrames < 60.f) {
+			bool validRobot = trackingRobot && jPeak > 20.f && jFrames > 7.f && jFrames < 80.f;
+			bool validCube = !trackingRobot && std::abs(y - jStartY) < 2.f && jPeak > 20.f && jFrames > 10.f && jFrames < 60.f;
+			if (validRobot) {
+				// Convert the observed peak into an equivalent launch speed and
+				// remember it for the exact Robot button-hold duration used.
+				int i = robotHoldIndex(trackingHold);
+				float measuredV = std::sqrt(std::max(0.f, 2.f * grav * jPeak));
+				if (measuredV > 1.f && measuredV < 30.f) {
+					robotJumpV[i] = robotJumpSeen[i] ? lerp(robotJumpV[i], measuredV, 0.35f) : measuredV;
+					robotJumpSeen[i] = true;
+					saveRobotModel();
+				}
+			} else if (validCube) {
 				float g = 8.f * jPeak / (jFrames * jFrames);
 				float v = 4.f * jPeak / jFrames;
 				grav = lerp(grav, std::clamp(g, 0.5f, 1.5f), 0.3f);
 				jumpV = lerp(jumpV, std::clamp(v, 6.f, 20.f), 0.3f);
 			}
 			tracking = false;
+			trackingRobot = false;
 		}
 	}
 
@@ -313,13 +371,13 @@ private:
 	}
 
 	// would a jump started after tWait frames of walking be survived?
-	bool simJump(float cx, float cy, float HS, float vxf, int tWait, float groundCy) const {
+	bool simJump(float cx, float cy, float HS, float vxf, int tWait, float groundCy, float launchV = -1.f) const {
 		float x = cx, y = cy, snap = 0.f;
 		for (int i = 0; i < tWait; i++) {
 			x += vxf;
 			if (check(x, y, y - HS, 0.f, false, HS, nullptr, snap) == 1) return false;
 		}
-		float vy = jumpV;
+		float vy = launchV > 0.f ? launchV : jumpV;
 		bool landed = false;
 		for (int i = 0; i < 80; i++) {
 			float prevB = y - HS;
@@ -362,16 +420,17 @@ private:
 		int W = walkFrames(cx, cy, HS, vxf, grp);
 		if (W >= planningHorizon()) { windowOpen = false; return; }
 
-		auto doJump = [&]() {
-			click(pl, p->m_isRobot ? 0.2f : 0.06f);
+		auto doJump = [&](float robotHold) {
+			float holdTime = p->m_isRobot ? robotHold : 0.06f;
+			click(pl, holdTime);
 			windowOpen = false;
 			elapsed = 0.f;
-			if (!p->m_isRobot) {
-				tracking = true;
-				jStartY = p->getPositionY();
-				jPeak = 0.f;
-				jFrames = 0.f;
-			}
+			tracking = true;
+			trackingRobot = p->m_isRobot;
+			trackingHold = holdTime;
+			jStartY = p->getPositionY();
+			jPeak = 0.f;
+			jFrames = 0.f;
 		};
 
 		// human mistakes: sometimes forgets this obstacle completely
@@ -381,22 +440,64 @@ private:
 		}
 		if (skipped[grp]) return;
 
-		// which jump times are survivable?
-		std::vector<char> ok(W, 0);
 		int last = -1;
-		for (int tt = 0; tt < W; tt++) {
-			ok[tt] = simJump(cx, cy, HS, vxf, tt, cy) ? 1 : 0;
-			if (ok[tt]) last = tt;
-		}
+		float selectedHold = 0.20f;
+		if (p->m_isRobot) {
+			// Robot jumps have variable height. Evaluate several press durations
+			// and choose a duration whose predicted path is safe for this route.
+			int candidateLast[ROBOT_HOLD_COUNT] = {};
+			bool candidateSafe[ROBOT_HOLD_COUNT] = {};
+			float candidateScore[ROBOT_HOLD_COUNT] = {};
+			for (int h = 0; h < ROBOT_HOLD_COUNT; h++) {
+				float hold = robotHoldAt(h);
+				float launchV = robotVelocityForHold(hold);
+				std::vector<char> ok(W, 0);
+				int candidate = -1;
+				for (int tt = 0; tt < W; tt++) {
+					ok[tt] = simJump(cx, cy, HS, vxf, tt, cy, launchV) ? 1 : 0;
+					if (ok[tt]) candidate = tt;
+				}
+				if (candidate < 0) continue;
+				int first = candidate;
+				while (first > 0 && ok[first - 1]) first--;
+				// Wait until this duration's safe window reaches the present.
+				if (first != 0) continue;
+				candidateSafe[h] = true;
+				candidateLast[h] = candidate;
+				// Prefer a wider timing window, with a small preference for the
+				// shortest jump that clears the route.
+				candidateScore[h] = (float)(candidate + 1) - hold * 5.f;
+			}
 
-		if (last < 0) { // no safe jump exists: jump at the last moment and hope
-			if (W <= 6) doJump();
-			return;
+			int chosen = -1;
+			int previous = robotHoldIndex(plannedRobotHold);
+			if (windowOpen && candidateSafe[previous]) chosen = previous;
+			if (chosen < 0) {
+				for (int h = 0; h < ROBOT_HOLD_COUNT; h++)
+					if (candidateSafe[h] && (chosen < 0 || candidateScore[h] > candidateScore[chosen]))
+						chosen = h;
+			}
+			if (chosen < 0) {
+				windowOpen = false;
+				return;
+			}
+			plannedRobotHold = robotHoldAt(chosen);
+			selectedHold = plannedRobotHold;
+			last = candidateLast[chosen];
+		} else {
+			std::vector<char> ok(W, 0);
+			for (int tt = 0; tt < W; tt++) {
+				ok[tt] = simJump(cx, cy, HS, vxf, tt, cy) ? 1 : 0;
+				if (ok[tt]) last = tt;
+			}
+			if (last < 0) {
+				if (W <= 6) doJump(0.20f);
+				return;
+			}
+			int first = last;
+			while (first > 0 && ok[first - 1]) first--;
+			if (first > 0) { windowOpen = false; return; }
 		}
-
-		int a = last; // start of the safe window that ends at the last safe moment
-		while (a > 0 && ok[a - 1]) a--;
-		if (a > 0) { windowOpen = false; return; } // window hasn't opened yet
 
 		if (!windowOpen) { windowOpen = true; elapsed = 0.f; }
 		else elapsed += dt * 60.f;
@@ -410,7 +511,7 @@ private:
 		// Low skill tends to wait later in the safe window; high skill aims
 		// closer to its center, leaving room for small physics/timing errors.
 		float safePoint = lerp((float)last * 0.85f, (float)last * 0.5f, t());
-		if (last == 0 || elapsed + shift >= safePoint) doJump();
+		if (last == 0 || elapsed + shift >= safePoint) doJump(selectedHold);
 	}
 
 	// ================= ship / ufo / wave =================
@@ -592,6 +693,7 @@ private:
 		Mod::get()->setSavedValue<std::string>(fmt::format("brain2_{}", levelID), s.str());
 		Mod::get()->setSavedValue<int>("skill50", skill);
 		Mod::get()->setSavedValue<int>("maxcps", maxCPS);
+		saveRobotModel();
 	}
 
 	void loadBrain() {
