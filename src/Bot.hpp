@@ -257,6 +257,8 @@ public:
 	void onReset(PlayLayer* pl) {
 		attempts++;
 		setHeld(pl, false);
+		setPlatformerDirection(pl, 2, false, leftHeld);
+		setPlatformerDirection(pl, 3, false, rightHeld);
 		holdLeft = 0.f;
 		pendingOrbKey = 0;
 		pendingOrbObjectID = 0;
@@ -267,6 +269,7 @@ public:
 		windowOpen = false;
 		elapsed = 0.f;
 		tracking = false;
+		haveModeSample = false;
 		jitter.clear();
 		skipped.clear();
 		float keep = lerp(0.9f, 1.f, t());
@@ -276,6 +279,8 @@ public:
 
 	void onComplete(PlayLayer* pl) {
 		setHeld(pl, false);
+		setPlatformerDirection(pl, 2, false, leftHeld);
+		setPlatformerDirection(pl, 3, false, rightHeld);
 		if (!enabled) return;
 		beaten = true;
 		pendingOrbKey = 0;
@@ -383,16 +388,34 @@ public:
 			}
 		}
 
-		// The trajectory planner is numeric-only: it never creates draw nodes,
-		// sprites, or an on-screen path. Handle only real, currently touchable
-		// standard jump orbs before issuing ordinary movement input.
-		if (activateTouchingOrb(pl, p)) return;
+		// Ship/UFO/Wave, Ball/Swing, Spider, Platformer, and Cube/Robot
+		// each need their own input and movement model.
+		if (p->m_isSideways) {
+			// The predictor is vertical-axis based; do not guess when gameplay
+			// rotation turns the gravity axis sideways.
+			setHeld(pl, false);
+			setPlatformerDirection(pl, 2, false, leftHeld);
+			setPlatformerDirection(pl, 3, false, rightHeld);
+			return;
+		}
+		if (!p->m_isDashing && activateTouchingOrb(pl, p)) return;
 
-		if (p->m_isShip || p->m_isBird || p->m_isDart) {
-			calibrateFly(p, dt);
-			flyControl(pl, p, px, py, dt);
+		if (pl->m_isPlatformer || p->m_isPlatformer) {
+			platformerControl(pl, p, px, py, dt);
 		} else {
-			jumpControl(pl, p, dt);
+			setPlatformerDirection(pl, 2, false, leftHeld);
+			setPlatformerDirection(pl, 3, false, rightHeld);
+			if (p->m_isShip || p->m_isBird || p->m_isDart) {
+				calibrateFly(p, dt);
+				flyControl(pl, p, px, py, dt);
+			} else if (p->m_isBall || p->m_isSwing) {
+				calibrateGravityMode(p, dt);
+				gravityModeControl(pl, p, px, py, dt);
+			} else if (p->m_isSpider) {
+				spiderControl(pl, p, px, py, dt);
+			} else {
+				jumpControl(pl, p, dt); // Cube and Robot
+			}
 		}
 	}
 
@@ -418,7 +441,13 @@ private:
 	std::unordered_map<int, bool> skipped; // per attempt
 	std::unordered_map<int, int> streak, lastDir;
 	bool held = false, haveLastX = false, haveSpeed = false;
+	bool leftHeld = false, rightHeld = false;
 	bool windowOpen = false, tracking = false, trackingRobot = false;
+	float gravityModeG[2] = {};
+	bool gravityModeGSeen[2] = {};
+	float lastModeVy = 0.f;
+	int lastGravityMode = -1;
+	bool lastModeUpsideDown = false, haveModeSample = false;
 	float trackingHold = 0.f, plannedRobotHold = 0.15f;
 	static constexpr int ROBOT_HOLD_COUNT = 5;
 	float robotJumpV[ROBOT_HOLD_COUNT] = {};
@@ -649,10 +678,110 @@ private:
 		return true;
 	}
 
+	bool setPlatformerDirection(PlayLayer* pl, int button, bool down, bool& state) {
+		if (state == down) return true;
+		if (down && !canPress()) return false;
+		pl->handleButton(down, button, true); // 2 = Left, 3 = Right
+		if (down) sincePress = 0.f;
+		state = down;
+		return true;
+	}
+
+	void calibrateGravityMode(PlayerObject* p, float dt) {
+		int mode = p->m_isSwing ? 1 : 0;
+		float vy = (float)p->m_yVelocity;
+		if (haveModeSample && lastGravityMode == mode &&
+			lastModeUpsideDown == p->m_isUpsideDown && sinceClick > 0.12f &&
+			!p->m_isOnGround && dt > 0.f) {
+			float accel = (vy - lastModeVy) / (dt * 60.f);
+			float gravityMagnitude = accel * (p->m_isUpsideDown ? 1.f : -1.f);
+			if (gravityMagnitude > 0.15f && gravityMagnitude < 2.5f) {
+				gravityModeG[mode] = gravityModeGSeen[mode]
+					? lerp(gravityModeG[mode], gravityMagnitude, 0.08f)
+					: gravityMagnitude;
+				gravityModeGSeen[mode] = true;
+			}
+		}
+		lastModeVy = vy;
+		lastGravityMode = mode;
+		lastModeUpsideDown = p->m_isUpsideDown;
+		haveModeSample = true;
+	}
+
+	float simGravityMode(PlayerObject* p, float x0, float y0, float vy0,
+		float HS, float vxf, int flipAt, float gravity, float minY, float maxY) const {
+		float x = x0, y = y0, vy = vy0, snap = 0.f;
+		bool inverted = p->m_isUpsideDown;
+		const int horizon = flyHorizon();
+		float cost = 0.f;
+		for (int f = 0; f < horizon; f++) {
+			if (flipAt == f) inverted = !inverted;
+			float prevBottom = y - HS;
+			x += vxf;
+			vy += inverted ? gravity : -gravity;
+			vy = std::clamp(vy, -16.f, 16.f);
+			y += vy;
+			if (y - HS < minY || y + HS > maxY)
+				return 100000.f - (float)f * 100.f + cost;
+
+			int collision = check(x, y, prevBottom, vy, true, HS, nullptr, snap, inverted);
+			if (collision == 1)
+				return 100000.f - (float)f * 100.f + cost;
+			if (collision == 2) {
+				y = snap;
+				vy = 0.f;
+			}
+
+			for (const auto* o : planNear) {
+				if (!o->hazard) continue;
+				float dx = std::max({o->inner.l - (x + HS), (x - HS) - o->inner.r, 0.f});
+				float dy = std::max({o->inner.b - (y + HS), (y - HS) - o->inner.t, 0.f});
+				float gap = std::sqrt(dx * dx + dy * dy);
+				if (gap < 22.f) cost += (22.f - gap) * (22.f - gap) * 0.006f;
+			}
+		}
+		return cost;
+	}
+
+	void gravityModeControl(PlayLayer* pl, PlayerObject* p, float px, float py, float dt) {
+		if (p->m_isDashing || p->m_controlsDisabled || !canPress()) return;
+		CCRect pr = p->getObjectRect();
+		float HS = std::clamp(pr.size.width * 0.5f - 3.f, 7.f, 18.f);
+		float vxf = std::max(80.f, speed) / 60.f;
+		float look = std::min(lerp(180.f, 800.f, t()), vxf * flyHorizon() + 50.f);
+		planNear.clear();
+		auto it = std::lower_bound(obs.begin(), obs.end(), px - HS - 80.f,
+			[](const Obstacle& o, float x) { return o.r.l < x; });
+		for (; it != obs.end() && it->r.l <= px + HS + look; ++it)
+			if (it->r.r > px - HS - 40.f) planNear.push_back(&*it);
+
+		int mode = p->m_isSwing ? 1 : 0;
+		float gravity = gravityModeGSeen[mode] ? gravityModeG[mode] : gravityFor(p);
+		if (p->m_isSwing) gravity *= 1.05f;
+		float minY = pl->getMinPortalY() + HS;
+		float maxY = pl->getMaxPortalY() - HS;
+		if (minY >= maxY) { minY = 90.f + HS; maxY = pl->m_maxGameplayY - HS; }
+
+		float bestCost = simGravityMode(p, px, py, (float)p->m_yVelocity,
+			HS, vxf, -1, gravity, minY, maxY);
+		int bestFlip = -1;
+		for (int f = 0; f <= 24; f += 2) {
+			float score = simGravityMode(p, px, py, (float)p->m_yVelocity,
+				HS, vxf, f, gravity, minY, maxY) + 1.0f + 0.025f * (float)f;
+			if (score < bestCost) {
+				bestCost = score;
+				bestFlip = f;
+			}
+		}
+		if (bestFlip == 0 && sinceClick > 0.055f)
+			click(pl, 0.045f);
+	}
+
 	// learn the real jump from watching our own jumps
 	void trackJump(PlayerObject* p, float dt) {
 		if (!tracking) return;
-		if (jumpState(p) != trackingState) {
+		if (p->m_isBall || p->m_isSpider || p->m_isSwing || p->m_isShip ||
+			p->m_isBird || p->m_isDart || p->m_isPlatformer || jumpState(p) != trackingState) {
 			tracking = false;
 			trackingRobot = false;
 			return;
@@ -923,6 +1052,77 @@ private:
 		// to the safe window so old lessons cannot push the bot past its limits.
 		float targetFrame = std::clamp(safePoint - shift, 0.f, (float)last);
 		if (last == 0 || elapsed >= targetFrame) doJump(selectedHold);
+	}
+
+	void spiderControl(PlayLayer* pl, PlayerObject* p, float px, float py, float dt) {
+		if (!p->m_isOnGround || p->m_isDashing || p->m_controlsDisabled ||
+			!canPress() || sinceClick < 0.06f) {
+			windowOpen = false;
+			return;
+		}
+		CCRect pr = p->getObjectRect();
+		float HS = std::clamp(pr.size.width * 0.5f - 3.f, 7.f, 18.f);
+		float cx = pr.getMidX(), cy = pr.getMidY();
+		float vxf = std::max(80.f, speed) / 60.f;
+		float look = std::min(lerp(180.f, 700.f, t()), vxf * 36.f + 50.f);
+		planNear.clear();
+		auto it = std::lower_bound(obs.begin(), obs.end(), cx - HS - 60.f,
+			[](const Obstacle& o, float x) { return o.r.l < x; });
+		for (; it != obs.end() && it->r.l <= cx + HS + look; ++it)
+			if (it->r.r > cx - HS - 30.f) planNear.push_back(&*it);
+
+		int blocker = 0;
+		int currentWindow = walkFrames(cx, cy, HS, vxf, blocker, p->m_isUpsideDown);
+		if (currentWindow > 18) return;
+
+		bool inverted = p->m_isUpsideDown;
+		bool targetInverted = !inverted;
+		float targetY = inverted ? -std::numeric_limits<float>::max()
+			: std::numeric_limits<float>::max();
+		const Obstacle* target = nullptr;
+		for (const auto* o : planNear) {
+			if (o->hazard || o->dynamicPad > 0.f) continue;
+			if (o->r.l >= cx + HS || o->r.r <= cx - HS) continue;
+			if (!inverted && o->r.b > cy + HS + 4.f) {
+				float candidate = o->r.b - HS;
+				if (candidate < targetY) { targetY = candidate; target = o; }
+			} else if (inverted && o->r.t < cy - HS - 4.f) {
+				float candidate = o->r.t + HS;
+				if (candidate > targetY) { targetY = candidate; target = o; }
+			}
+		}
+		if (!target) return;
+		if (targetY - HS < pl->getMinPortalY() ||
+			targetY + HS > pl->m_maxGameplayY) return;
+
+		Box sweep{cx - HS, cx + HS, std::min(cy, targetY) - HS,
+			std::max(cy, targetY) + HS};
+		Box landing{cx - HS - collisionMargin(), cx + HS + collisionMargin(),
+			targetY - HS - collisionMargin(), targetY + HS + collisionMargin()};
+		for (const auto* o : planNear) {
+			if (o->hazard && (boxHit(sweep, o->inner) || boxHit(landing, o->inner)))
+				return;
+			if (!o->hazard && o != target && boxHit(landing, o->r))
+				return;
+		}
+
+		float x = cx, snap = 0.f;
+		for (int f = 0; f < 30; f++) {
+			x += vxf;
+			if (check(x, targetY, targetY - HS, 0.f, false, HS,
+				nullptr, snap, targetInverted) == 1) return;
+		}
+		click(pl, 0.045f);
+	}
+
+	void platformerControl(PlayLayer* pl, PlayerObject* p, float px, float py, float dt) {
+		if (p->m_controlsDisabled || p->m_isDashing) return;
+		setPlatformerDirection(pl, 2, false, leftHeld);
+		setPlatformerDirection(pl, 3, true, rightHeld);
+		if (std::abs(p->m_platformerXVelocity) > 0.1)
+			speed = std::clamp((float)std::abs(p->m_platformerXVelocity) * 60.f, 80.f, 900.f);
+		else if (!haveSpeed) speed = 220.f;
+		jumpControl(pl, p, dt);
 	}
 
 	// ================= ship / ufo / wave =================
