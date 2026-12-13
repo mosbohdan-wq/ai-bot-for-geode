@@ -253,6 +253,7 @@ private:
 	static constexpr float HAZ_SCALE = 0.6f;       // real spike hitbox vs. its picture
 	static constexpr float HAZ_PLAYER_HALF = 10.f; // player hitbox vs. hazards
 	int planningHorizon() const { return 70 + (int)std::round(t() * 20.f); } // 70..90 frames
+	float collisionMargin() const { return lerp(2.25f, 0.75f, t()); }
 
 	std::vector<Obstacle> obs;
 	std::vector<const Obstacle*> planNear;
@@ -458,12 +459,17 @@ private:
 	// 0 = nothing, 1 = dead, 2 = landed on a block
 	int check(float x, float y, float prevBottom, float vy, bool air, float HS,
 		const Obstacle** killer, float& snapY) const {
-		Box hz{x - HAZ_PLAYER_HALF, x + HAZ_PLAYER_HALF, y - HAZ_PLAYER_HALF, y + HAZ_PLAYER_HALF};
-		Box pb{x - HS, x + HS, y - HS + (air ? 0.f : 4.f), y + HS};
+		const float margin = collisionMargin();
+		Box hz{x - HAZ_PLAYER_HALF - margin, x + HAZ_PLAYER_HALF + margin,
+			y - HAZ_PLAYER_HALF - margin, y + HAZ_PLAYER_HALF + margin};
+		Box pb{x - HS - margin, x + HS + margin,
+			y - HS - margin + (air ? 0.f : 4.f), y + HS + margin};
 		bool land = false;
 		for (auto o : planNear) {
 			if (o->hazard) {
-				if (boxHit(hz, o->inner)) {
+				Box safeInner{o->inner.l - margin, o->inner.r + margin,
+					o->inner.b - margin, o->inner.t + margin};
+				if (boxHit(hz, safeInner)) {
 					if (killer) *killer = o;
 					return 1;
 				}
@@ -548,7 +554,9 @@ private:
 
 		auto doJump = [&](float robotHold) {
 			float holdTime = p->m_isRobot ? robotHold : 0.06f;
-			click(pl, holdTime);
+			// A jump needs a fresh press edge, even after a mode transition.
+			if (held) setHeld(pl, false);
+			if (!click(pl, holdTime)) return;
 			windowOpen = false;
 			elapsed = 0.f;
 			tracking = true;
@@ -637,7 +645,10 @@ private:
 		// Low skill tends to wait later in the safe window; high skill aims
 		// closer to its center, leaving room for small physics/timing errors.
 		float safePoint = lerp((float)last * 0.85f, (float)last * 0.5f, t());
-		if (last == 0 || elapsed + shift >= safePoint) doJump(selectedHold);
+		// Positive learned bias means "jump earlier". Clamp the adjusted target
+		// to the safe window so old lessons cannot push the bot past its limits.
+		float targetFrame = std::clamp(safePoint - shift, 0.f, (float)last);
+		if (last == 0 || elapsed >= targetFrame) doJump(selectedHold);
 	}
 
 	// ================= ship / ufo / wave =================
@@ -698,8 +709,9 @@ private:
 		bool h = held0;
 		int sinceP = (int)(sincePress * 60.f);
 		int minGap = std::max(1, (int)std::ceil(60.f / (float)maxCPS));
-		float HH = (mode == F_WAVE) ? 4.f : HAZ_PLAYER_HALF - 1.f;
-		float hs = (mode == F_WAVE) ? 7.f : HS;
+		float margin = collisionMargin();
+		float HH = ((mode == F_WAVE) ? 4.f : HAZ_PLAYER_HALF - 1.f) + margin;
+		float hs = ((mode == F_WAVE) ? 7.f : HS) + margin;
 
 		const int horizon = flyHorizon();
 		for (int f = 0; f < horizon; f++) {
@@ -732,10 +744,10 @@ private:
 				float pd = planPad[i];
 				if (o->hazard) {
 					Box hz{x - HH, x + HH, y - HH, y + HH};
-					if (boxHit(hz, grow(o->inner, pd))) return 1e5f - f * 100.f + cost;
+					if (boxHit(hz, grow(o->inner, pd + margin))) return 1e5f - f * 100.f + cost;
 					continue;
 				}
-				Box rr = grow(o->r, pd * 0.5f);
+				Box rr = grow(o->r, pd * 0.5f + margin * 0.5f);
 				Box pb{x - hs, x + hs, y - hs, y + hs};
 				if (boxHit(pb, rr)) {
 					float penX = std::min(x + hs - rr.l, rr.r - (x - hs));
