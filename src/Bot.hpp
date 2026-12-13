@@ -65,6 +65,10 @@ public:
 		obs.clear();
 		bias.clear();
 		pad.clear();
+		streak.clear();
+		lastDir.clear();
+		jitter.clear();
+		skipped.clear();
 		attempts = 0;
 		bestPercent = 0.f;
 		beaten = false;
@@ -84,7 +88,8 @@ public:
 			float hh = (ob.r.t - ob.r.b) * 0.5f * HAZ_SCALE;
 			ob.inner = {cxh - hw, cxh + hw, cyh - hh, cyh + hh};
 			ob.key = keyOf(ob.r.l, ob.r.b);
-			ob.grp = (int)(ob.r.l / 45.f);
+			// Learn per obstacle, not per broad 45-unit position bucket.
+			ob.grp = ob.key;
 			obs.push_back(ob);
 		}
 		std::sort(obs.begin(), obs.end(), [](auto& a, auto& b) { return a.r.l < b.r.l; });
@@ -105,6 +110,7 @@ public:
 		skipped.clear();
 		float keep = lerp(0.9f, 1.f, t());
 		for (auto& [k, v] : bias) v *= keep;
+		saveBrain();
 	}
 
 	void onComplete(PlayLayer* pl) {
@@ -124,11 +130,11 @@ public:
 		if (!enabled) return;
 		auto p = pl->m_player1;
 		bestPercent = std::max(bestPercent, pl->getCurrentPercent());
-		if (!killer) return;
+		if (!killer) { saveBrain(); return; }
 
 		auto rc = killer->getObjectRect();
 		int key = keyOf(rc.getMinX(), rc.getMinY());
-		int grp = (int)(rc.getMinX() / 45.f);
+		int grp = key;
 		float lr = lerp(0.25f, 1.f, t());
 
 		if (p->m_isShip || p->m_isBird || p->m_isDart) {
@@ -143,7 +149,8 @@ public:
 			float step = 1.0f * lr * (1.f + s);
 			bias[grp] = std::clamp(bias[grp] + dir * step, -14.f, 14.f);
 		}
-		if (attempts % 10 == 0) saveBrain();
+		// Persist every lesson so a crash or game exit cannot erase recent learning.
+		saveBrain();
 	}
 
 	void save() { saveBrain(); }
@@ -567,6 +574,8 @@ private:
 		std::ostringstream s;
 		for (auto& [k, v] : bias) s << "b:" << k << ":" << v << ";";
 		for (auto& [k, v] : pad) s << "p:" << k << ":" << v << ";";
+		for (auto& [k, v] : streak) s << "s:" << k << ":" << v << ";";
+		for (auto& [k, v] : lastDir) s << "d:" << k << ":" << v << ";";
 		Mod::get()->setSavedValue<std::string>(fmt::format("brain2_{}", levelID), s.str());
 		Mod::get()->setSavedValue<int>("skill", skill);
 		Mod::get()->setSavedValue<int>("maxcps", maxCPS);
@@ -581,7 +590,10 @@ private:
 			int key;
 			float val;
 			if (sscanf(item.c_str(), "%c:%d:%f", &type, &key, &val) == 3) {
-				(type == 'b' ? bias : pad)[key] = val;
+				if (type == 'b') bias[key] = val;
+				else if (type == 'p') pad[key] = val;
+				else if (type == 's') streak[key] = (int)val;
+				else if (type == 'd') lastDir[key] = (int)val;
 			}
 		}
 	}
