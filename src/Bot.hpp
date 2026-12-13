@@ -2,6 +2,7 @@
 #include <Geode/Geode.hpp>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <unordered_map>
@@ -15,11 +16,19 @@ static inline bool boxHit(const Box& a, const Box& o) {
 }
 
 struct Obstacle {
-	Box r;      // full rectangle
-	Box inner;  // smaller real hitbox (hazards)
+	Box r;      // live rectangle, conservatively expanded for triggered motion
+	Box inner;  // real / conservative hazard hitbox
 	bool hazard;
-	int key;    // exact id
+	int key;    // stable start-position key
 	int grp;    // position bucket, lessons are stored per bucket
+	GameObject* source;
+	float dynamicPad;
+};
+
+struct PortalInfo {
+	GameObject* source;
+	int objectID;
+	Box r;
 };
 
 /*
@@ -89,23 +98,106 @@ public:
 		}
 		maxCPS = std::clamp(Mod::get()->getSavedValue<int>("maxcps", 20), 3, 60);
 
+		portals.clear();
+		moveTriggers.clear();
+		rotateTriggers.clear();
+		detectedMoveTriggers = 0;
+		detectedRotateTriggers = 0;
+		hiddenCollisionObjects = 0;
+		std::vector<GameObject*> allObjects;
 		for (auto o : CCArrayExt<GameObject*>(pl->m_objects)) {
+			if (!o) continue;
+			allObjects.push_back(o);
+
+			// Blue/yellow gravity portals and normal/mini size portals.
+			if (o->m_objectID == 10 || o->m_objectID == 11 ||
+				o->m_objectID == 99 || o->m_objectID == 101) {
+				auto rc = o->getObjectRect();
+				portals.push_back({o, o->m_objectID,
+					{rc.getMinX(), rc.getMaxX(), rc.getMinY(), rc.getMaxY()}});
+			}
+
+			// Move (901) and Rotate (1346) triggers expose their target groups
+			// and movement/rotation settings through EffectGameObject.
+			if (o->m_isTrigger && (o->m_objectID == 901 || o->m_objectID == 1346)) {
+				auto* effect = static_cast<EffectGameObject*>(o);
+				if (o->m_objectID == 901) {
+					moveTriggers.push_back(effect);
+					detectedMoveTriggers++;
+				} else {
+					rotateTriggers.push_back(effect);
+					detectedRotateTriggers++;
+				}
+			}
+		}
+
+		for (auto o : allObjects) {
 			auto type = o->m_objectType;
 			if (type != GameObjectType::Hazard && type != GameObjectType::Solid) continue;
+			// Hidden/invisible geometry still collides. Do not filter by visual
+			// visibility or toggle state; only NoTouch geometry is non-colliding.
+			if (o->m_isNoTouch) continue;
+			if (o->m_isHide || o->m_isInvisible || o->m_isInvisibleBlock)
+				hiddenCollisionObjects++;
+
 			auto rc = o->getObjectRect();
-			Obstacle ob;
-			ob.r = {rc.getMinX(), rc.getMaxX(), rc.getMinY(), rc.getMaxY()};
+			Box base{rc.getMinX(), rc.getMaxX(), rc.getMinY(), rc.getMaxY()};
+			Obstacle ob{};
+			ob.r = base;
 			ob.hazard = (type == GameObjectType::Hazard);
-			float cxh = (ob.r.l + ob.r.r) * 0.5f, cyh = (ob.r.b + ob.r.t) * 0.5f;
-			float hw = (ob.r.r - ob.r.l) * 0.5f * HAZ_SCALE;
-			float hh = (ob.r.t - ob.r.b) * 0.5f * HAZ_SCALE;
+			ob.source = o;
+			ob.dynamicPad = 0.f;
+
+			// Reserve room for every configured move affecting this group.
+			for (auto* trigger : moveTriggers) {
+				if (!trigger || trigger->m_targetGroupID <= 0 ||
+					!o->belongsToGroup(trigger->m_targetGroupID)) continue;
+				float dx = trigger->m_moveOffset.x;
+				float dy = trigger->m_moveOffset.y;
+				float move = std::sqrt(dx * dx + dy * dy);
+				if (trigger->m_lockToPlayerX || trigger->m_lockToPlayerY ||
+					trigger->m_lockToCameraX || trigger->m_lockToCameraY ||
+					trigger->m_useMoveTarget || trigger->m_isDynamicMode)
+					move = std::max(move, 180.f);
+				ob.dynamicPad += move;
+			}
+
+			// A rotating group's full possible sweep is covered by a conservative
+			// displacement bound around its centre group (or its own centre).
+			for (auto* trigger : rotateTriggers) {
+				if (!trigger || trigger->m_targetGroupID <= 0 ||
+					!o->belongsToGroup(trigger->m_targetGroupID)) continue;
+				float halfW = (base.r - base.l) * 0.5f;
+				float halfH = (base.t - base.b) * 0.5f;
+				float halfDiagonal = std::sqrt(halfW * halfW + halfH * halfH);
+				float radius = halfDiagonal;
+				bool foundCenter = false;
+				if (trigger->m_centerGroupID > 0) {
+					for (auto* centerObject : allObjects) {
+						if (!centerObject->belongsToGroup(trigger->m_centerGroupID)) continue;
+						auto center = centerObject->getPosition();
+						auto objectCenter = o->getPosition();
+						float dx = objectCenter.x - center.x;
+						float dy = objectCenter.y - center.y;
+						radius = std::sqrt(dx * dx + dy * dy) + halfDiagonal;
+						foundCenter = true;
+						break;
+					}
+				}
+				ob.dynamicPad = std::max(ob.dynamicPad,
+					foundCenter ? 2.f * radius : 2.f * halfDiagonal);
+			}
+
+			float cxh = (base.l + base.r) * 0.5f, cyh = (base.b + base.t) * 0.5f;
+			float hw = (base.r - base.l) * 0.5f * HAZ_SCALE;
+			float hh = (base.t - base.b) * 0.5f * HAZ_SCALE;
 			ob.inner = {cxh - hw, cxh + hw, cyh - hh, cyh + hh};
-			ob.key = keyOf(ob.r.l, ob.r.b);
-			// Learn per obstacle, not per broad 45-unit position bucket.
+			ob.key = keyOf(base.l, base.b);
 			ob.grp = ob.key;
 			obs.push_back(ob);
 		}
 		std::sort(obs.begin(), obs.end(), [](auto& a, auto& b) { return a.r.l < b.r.l; });
+		std::sort(portals.begin(), portals.end(), [](auto& a, auto& b) { return a.r.l < b.r.l; });
 		loadBrain();
 		loadRobotModel();
 	}
@@ -206,6 +298,10 @@ public:
 		auto p = pl->m_player1;
 		if (!p || p->m_isDead) return;
 
+		// Move/Rotate triggers update GameObject positions during postUpdate.
+		// Refresh the actual collision geometry before making any prediction.
+		refreshWorldObjects();
+
 		float px = p->getPositionX();
 		float py = p->getPositionY();
 		if (haveLastX) {
@@ -257,6 +353,9 @@ private:
 
 	std::vector<Obstacle> obs;
 	std::vector<const Obstacle*> planNear;
+	std::vector<PortalInfo> portals;
+	std::vector<EffectGameObject*> moveTriggers, rotateTriggers;
+	int detectedMoveTriggers = 0, detectedRotateTriggers = 0, hiddenCollisionObjects = 0;
 	std::unordered_map<int, float> bias;   // grp -> shift in frames (+ = click earlier)
 	std::unordered_map<int, float> pad;    // key -> extra clearance (flying)
 	std::unordered_map<int, bool> unsafeOrbs; // orb key -> caused a recent death
@@ -275,12 +374,83 @@ private:
 	float speed = 311.f, elapsed = 0.f;
 	float jumpV = 11.18f, grav = 0.958f; // self-calibrating cube physics (per 60Hz frame)
 	float jStartY = 0.f, jPeak = 0.f, jFrames = 0.f;
+	float stateJumpV[4] = {}, stateGrav[4] = {};
+	bool stateJumpSeen[4] = {};
+	int trackingState = 0;
 	int levelID = 0;
 	std::mt19937 rng{std::random_device{}()};
 
 	static float lerp(float a, float b, float t) { return a + (b - a) * std::clamp(t, 0.f, 1.f); }
 	float t() const { return std::clamp(skill / 50.f, 0.f, 1.f); }
 	static int keyOf(float x, float y) { return (int)x * 31 + (int)y; }
+
+	int jumpState(const PlayerObject* p) const {
+		int state = p->m_vehicleSize < 0.8f ? 1 : 0;
+		if (p->m_isUpsideDown) state |= 2;
+		return state;
+	}
+
+	float jumpVelocityFor(const PlayerObject* p) const {
+		int state = jumpState(p);
+		if (stateJumpSeen[state]) return stateJumpV[state];
+		return jumpV * ((state & 1) ? 0.86f : 1.f);
+	}
+
+	float gravityFor(const PlayerObject* p) const {
+		int state = jumpState(p);
+		return stateJumpSeen[state] ? stateGrav[state] : grav;
+	}
+
+	static Box rectBox(const cocos2d::CCRect& rc) {
+		return {rc.getMinX(), rc.getMaxX(), rc.getMinY(), rc.getMaxY()};
+	}
+
+	static Box expandBox(const Box& b, float amount) {
+		return {b.l - amount, b.r + amount, b.b - amount, b.t + amount};
+	}
+
+	void refreshWorldObjects() {
+		bool resort = false;
+		for (auto& ob : obs) {
+			if (!ob.source) continue;
+			Box old = ob.r;
+			Box live = rectBox(ob.source->getObjectRect());
+			float pad = ob.dynamicPad;
+			ob.r = expandBox(live, pad);
+			if (ob.hazard && pad > 0.f) {
+				// Don't shrink a transformed hazard to its original picture hitbox.
+				ob.inner = ob.r;
+			} else {
+				float cx = (live.l + live.r) * 0.5f;
+				float cy = (live.b + live.t) * 0.5f;
+				float hw = (live.r - live.l) * 0.5f * HAZ_SCALE;
+				float hh = (live.t - live.b) * 0.5f * HAZ_SCALE;
+				ob.inner = {cx - hw - pad, cx + hw + pad, cy - hh - pad, cy + hh + pad};
+			}
+			if (std::abs(old.l - ob.r.l) > 0.1f || std::abs(old.r - ob.r.r) > 0.1f ||
+				std::abs(old.b - ob.r.b) > 0.1f || std::abs(old.t - ob.r.t) > 0.1f)
+				resort = true;
+		}
+		for (auto& portal : portals) {
+			if (!portal.source) continue;
+			portal.r = rectBox(portal.source->getObjectRect());
+		}
+		if (resort)
+			std::sort(obs.begin(), obs.end(), [](auto& a, auto& b) { return a.r.l < b.r.l; });
+		std::sort(portals.begin(), portals.end(), [](auto& a, auto& b) { return a.r.l < b.r.l; });
+	}
+
+	bool hasStatePortalBeforeObstacle(float playerX, float obstacleX, float halfSize) const {
+		for (const auto& portal : portals) {
+			if (portal.objectID != 10 && portal.objectID != 11 &&
+				portal.objectID != 99 && portal.objectID != 101) continue;
+			// Let the live player state update on portal entry, then re-plan using
+			// the actual mini/normal size and gravity flags on the next frame.
+			if (portal.r.r >= playerX - halfSize && portal.r.l < obstacleX)
+				return true;
+		}
+		return false;
+	}
 
 	float robotHoldAt(int i) const {
 		static constexpr float holds[ROBOT_HOLD_COUNT] = {0.04f, 0.08f, 0.14f, 0.22f, 0.34f};
@@ -429,9 +599,15 @@ private:
 	// learn the real jump from watching our own jumps
 	void trackJump(PlayerObject* p, float dt) {
 		if (!tracking) return;
+		if (jumpState(p) != trackingState) {
+			tracking = false;
+			trackingRobot = false;
+			return;
+		}
 		float y = p->getPositionY();
 		jFrames += dt * 60.f;
-		jPeak = std::max(jPeak, y - jStartY);
+		float gravityDirection = p->m_isUpsideDown ? -1.f : 1.f;
+		jPeak = std::max(jPeak, (y - jStartY) * gravityDirection);
 		if (p->m_isOnGround && jFrames > 3.f) {
 			bool validRobot = trackingRobot && jPeak > 20.f && jFrames > 7.f && jFrames < 80.f;
 			bool validCube = !trackingRobot && std::abs(y - jStartY) < 2.f && jPeak > 20.f && jFrames > 10.f && jFrames < 60.f;
@@ -439,7 +615,7 @@ private:
 				// Convert the observed peak into an equivalent launch speed and
 				// remember it for the exact Robot button-hold duration used.
 				int i = robotHoldIndex(trackingHold);
-				float measuredV = std::sqrt(std::max(0.f, 2.f * grav * jPeak));
+				float measuredV = std::sqrt(std::max(0.f, 2.f * gravityFor(p) * jPeak));
 				if (measuredV > 1.f && measuredV < 30.f) {
 					robotJumpV[i] = robotJumpSeen[i] ? lerp(robotJumpV[i], measuredV, 0.35f) : measuredV;
 					robotJumpSeen[i] = true;
@@ -448,8 +624,21 @@ private:
 			} else if (validCube) {
 				float g = 8.f * jPeak / (jFrames * jFrames);
 				float v = 4.f * jPeak / jFrames;
-				grav = lerp(grav, std::clamp(g, 0.5f, 1.5f), 0.3f);
-				jumpV = lerp(jumpV, std::clamp(v, 6.f, 20.f), 0.3f);
+				int state = trackingState;
+				float calibratedG = std::clamp(g, 0.5f, 1.5f);
+				float calibratedV = std::clamp(v, 6.f, 20.f);
+				if (stateJumpSeen[state]) {
+					stateGrav[state] = lerp(stateGrav[state], calibratedG, 0.3f);
+					stateJumpV[state] = lerp(stateJumpV[state], calibratedV, 0.3f);
+				} else {
+					stateGrav[state] = calibratedG;
+					stateJumpV[state] = calibratedV;
+					stateJumpSeen[state] = true;
+				}
+				if (state == 0) {
+					grav = stateGrav[state];
+					jumpV = stateJumpV[state];
+				}
 			}
 			tracking = false;
 			trackingRobot = false;
@@ -458,12 +647,14 @@ private:
 
 	// 0 = nothing, 1 = dead, 2 = landed on a block
 	int check(float x, float y, float prevBottom, float vy, bool air, float HS,
-		const Obstacle** killer, float& snapY) const {
+		const Obstacle** killer, float& snapY, bool inverted = false) const {
 		const float margin = collisionMargin();
 		Box hz{x - HAZ_PLAYER_HALF - margin, x + HAZ_PLAYER_HALF + margin,
 			y - HAZ_PLAYER_HALF - margin, y + HAZ_PLAYER_HALF + margin};
-		Box pb{x - HS - margin, x + HS + margin,
-			y - HS - margin + (air ? 0.f : 4.f), y + HS + margin};
+		float lower = y - HS - margin + ((!air && !inverted) ? 4.f : 0.f);
+		float upper = y + HS + margin - ((!air && inverted) ? 4.f : 0.f);
+		Box pb{x - HS - margin, x + HS + margin, lower, upper};
+		float prevTop = prevBottom + 2.f * HS;
 		bool land = false;
 		for (auto o : planNear) {
 			if (o->hazard) {
@@ -474,8 +665,11 @@ private:
 					return 1;
 				}
 			} else if (boxHit(pb, o->r)) {
-				if (air && vy <= 0.f && prevBottom >= o->r.t - 6.f) {
+				if (!inverted && air && vy <= 0.f && prevBottom >= o->r.t - 6.f) {
 					snapY = o->r.t + HS;
+					land = true;
+				} else if (inverted && air && vy >= 0.f && prevTop <= o->r.b + 6.f) {
+					snapY = o->r.b - HS;
 					land = true;
 				} else {
 					if (killer) *killer = o;
@@ -486,13 +680,13 @@ private:
 		return land ? 2 : 0;
 	}
 
-	int walkFrames(float cx, float cy, float HS, float vxf, int& blockerGrp) const {
+	int walkFrames(float cx, float cy, float HS, float vxf, int& blockerGrp, bool inverted = false) const {
 		float x = cx, snap = 0.f;
 		const Obstacle* k = nullptr;
 		const int horizon = planningHorizon();
 		for (int i = 0; i < horizon; i++) {
 			x += vxf;
-			if (check(x, cy, cy - HS, 0.f, false, HS, &k, snap) == 1) {
+			if (check(x, cy, cy - HS, 0.f, false, HS, &k, snap, inverted) == 1) {
 				blockerGrp = k ? k->grp : 0;
 				return i;
 			}
@@ -502,29 +696,41 @@ private:
 
 	// would a jump started after tWait frames of walking be survived?
 	bool simJump(float cx, float cy, float HS, float vxf, int tWait, float groundCy,
-		float launchV = -1.f, bool useGroundPlane = true, float maxY = 1000000.f) const {
+		float launchV = -1.f, bool useGroundPlane = true, float maxY = 1000000.f,
+		bool inverted = false, float gravity = -1.f, float minY = -1000000.f) const {
 		float x = cx, y = cy, snap = 0.f;
+		float g = gravity > 0.f ? gravity : grav;
 		for (int i = 0; i < tWait; i++) {
 			x += vxf;
-			if (check(x, y, y - HS, 0.f, false, HS, nullptr, snap) == 1) return false;
+			if (check(x, y, y - HS, 0.f, false, HS, nullptr, snap, inverted) == 1) return false;
 		}
 		float vy = launchV > 0.f ? launchV : jumpV;
+		vy = inverted ? -std::abs(vy) : std::abs(vy);
 		bool landed = false;
 		for (int i = 0; i < 80; i++) {
 			float prevB = y - HS;
 			x += vxf;
-			y += vy - 0.5f * grav;
-			vy -= grav;
-			if (y > maxY) return false;
-			int r = check(x, y, prevB, vy, true, HS, nullptr, snap);
+			if (inverted) {
+				y += vy + 0.5f * g;
+				vy += g;
+				if (y < minY) return false;
+			} else {
+				y += vy - 0.5f * g;
+				vy -= g;
+				if (y > maxY) return false;
+			}
+			int r = check(x, y, prevB, vy, true, HS, nullptr, snap, inverted);
 			if (r == 1) return false;
 			if (r == 2) { y = snap; landed = true; break; }
-			if (useGroundPlane && y <= groundCy && vy < 0.f) { y = groundCy; landed = true; break; }
+			if (useGroundPlane && ((!inverted && y <= groundCy && vy < 0.f) ||
+				(inverted && y >= groundCy && vy > 0.f))) {
+				y = groundCy; landed = true; break;
+			}
 		}
 		if (!landed) return false;
 		for (int k = 0; k < 8; k++) {
 			x += vxf;
-			if (check(x, y, y - HS, 0.f, false, HS, nullptr, snap) == 1) return false;
+			if (check(x, y, y - HS, 0.f, false, HS, nullptr, snap, inverted) == 1) return false;
 		}
 		return true;
 	}
@@ -549,8 +755,19 @@ private:
 		}
 
 		int grp = 0;
-		int W = walkFrames(cx, cy, HS, vxf, grp);
+		int W = walkFrames(cx, cy, HS, vxf, grp, p->m_isUpsideDown);
 		if (W >= planningHorizon()) { windowOpen = false; return; }
+		float nextObstacleX = std::numeric_limits<float>::max();
+		for (auto* obstacle : planNear)
+			if (obstacle->r.r > cx) nextObstacleX = std::min(nextObstacleX, obstacle->r.l);
+		if (nextObstacleX < std::numeric_limits<float>::max() &&
+			hasStatePortalBeforeObstacle(cx, nextObstacleX, HS)) {
+			windowOpen = false;
+			return;
+		}
+		float modelJumpV = jumpVelocityFor(p);
+		float modelGravity = gravityFor(p);
+		bool invertedGravity = p->m_isUpsideDown;
 
 		auto doJump = [&](float robotHold) {
 			float holdTime = p->m_isRobot ? robotHold : 0.06f;
@@ -562,6 +779,7 @@ private:
 			tracking = true;
 			trackingRobot = p->m_isRobot;
 			trackingHold = holdTime;
+			trackingState = jumpState(p);
 			jStartY = p->getPositionY();
 			jPeak = 0.f;
 			jFrames = 0.f;
@@ -585,10 +803,12 @@ private:
 			for (int h = 0; h < ROBOT_HOLD_COUNT; h++) {
 				float hold = robotHoldAt(h);
 				float launchV = robotVelocityForHold(hold);
+				if (p->m_vehicleSize < 0.8f) launchV *= 0.86f;
 				std::vector<char> ok(W, 0);
 				int candidate = -1;
 				for (int tt = 0; tt < W; tt++) {
-					ok[tt] = simJump(cx, cy, HS, vxf, tt, cy, launchV) ? 1 : 0;
+					ok[tt] = simJump(cx, cy, HS, vxf, tt, cy, launchV, true,
+						pl->m_maxGameplayY, invertedGravity, modelGravity, pl->getMinPortalY()) ? 1 : 0;
 					if (ok[tt]) candidate = tt;
 				}
 				if (candidate < 0) continue;
@@ -621,7 +841,8 @@ private:
 		} else {
 			std::vector<char> ok(W, 0);
 			for (int tt = 0; tt < W; tt++) {
-				ok[tt] = simJump(cx, cy, HS, vxf, tt, cy) ? 1 : 0;
+				ok[tt] = simJump(cx, cy, HS, vxf, tt, cy, modelJumpV, true,
+					pl->m_maxGameplayY, invertedGravity, modelGravity, pl->getMinPortalY()) ? 1 : 0;
 				if (ok[tt]) last = tt;
 			}
 			if (last < 0) {
@@ -667,15 +888,17 @@ private:
 	void calibrateFly(PlayerObject* p, float dt) {
 		if (p->m_isDart) { haveVy = false; return; }
 		float vy = (float)p->m_yVelocity;
+		float gravityDirection = p->m_isUpsideDown ? -1.f : 1.f;
 		if (justClicked) {
-			if (p->m_isBird && vy > 1.f) ufoImp = lerp(ufoImp, vy, 0.3f);
+			if (p->m_isBird && vy * gravityDirection > 1.f)
+				ufoImp = lerp(ufoImp, vy * gravityDirection, 0.3f);
 			justClicked = false;
 			lastVy = vy; haveVy = true; prevHeld = held;
 			return;
 		}
 		vmax = std::clamp(std::max(vmax, std::abs(vy)), 4.f, 16.f);
 		if (haveVy && prevHeld == held && !p->m_isOnGround) {
-			float a = (vy - lastVy) / (dt * 60.f);
+			float a = (vy - lastVy) / (dt * 60.f) * gravityDirection;
 			if (std::abs(vy) < vmax * 0.92f && std::abs(a) < 2.f && std::abs(a) > 0.05f) {
 				if (p->m_isShip && held) aUp = lerp(aUp, std::clamp(a, 0.1f, 2.f), 0.05f);
 				else if (!held) aDown = lerp(aDown, std::clamp(a, -2.f, -0.1f), 0.05f);
@@ -704,8 +927,9 @@ private:
 
 	// lower is better; >= 1e4 means "crashes"
 	float simFly(int mode, float x0, float y0, float vy0, bool held0, float c,
-		float HS, float vxf, float dead, float minY, float maxY) const {
+		float HS, float vxf, float dead, float minY, float maxY, bool inverted) const {
 		float x = x0, y = y0, vy = vy0, cost = 0.f;
+		float gravityDirection = inverted ? -1.f : 1.f;
 		bool h = held0;
 		int sinceP = (int)(sincePress * 60.f);
 		int minGap = std::max(1, (int)std::ceil(60.f / (float)maxCPS));
@@ -715,20 +939,21 @@ private:
 
 		const int horizon = flyHorizon();
 		for (int f = 0; f < horizon; f++) {
-			bool want = flyWant(mode, y, vy, c, dead, mode == F_UFO ? false : h, sinceP, minGap);
+			bool want = flyWant(mode, y * gravityDirection, vy * gravityDirection,
+				c * gravityDirection, dead, mode == F_UFO ? false : h, sinceP, minGap);
 			if (mode == F_WAVE) {
 				if (want && !h) sinceP = 0; else sinceP++;
 				h = want;
-				y += want ? vxf : -vxf;
+				y += (want ? vxf : -vxf) * gravityDirection;
 			} else if (mode == F_SHIP) {
 				if (want && !h) sinceP = 0; else sinceP++;
 				h = want;
-				vy += want ? aUp : aDown;
+				vy += (want ? aUp : aDown) * gravityDirection;
 				vy = std::clamp(vy, -vmax, vmax);
 				y += vy;
 			} else {
-				if (want) { vy = ufoImp; sinceP = 0; }
-				else { vy += aDown; sinceP++; }
+				if (want) { vy = ufoImp * gravityDirection; sinceP = 0; }
+				else { vy += aDown * gravityDirection; sinceP++; }
 				vy = std::clamp(vy, -vmax, vmax);
 				y += vy;
 			}
@@ -802,8 +1027,9 @@ private:
 			}
 
 			float bestC = py, bestCost = 1e9f;
+			bool invertedGravity = p->m_isUpsideDown;
 			auto tryC = [&](float c, float bonus) {
-				float cost = simFly(mode, px, py, vy, held, c, HS, vxf, dead, minY, maxY)
+				float cost = simFly(mode, px, py, vy, held, c, HS, vxf, dead, minY, maxY, invertedGravity)
 					+ std::abs(c - py) * 0.01f - bonus;
 				if (cost < bestCost) { bestCost = cost; bestC = c; }
 			};
@@ -817,7 +1043,9 @@ private:
 
 		int sinceP = (int)(sincePress * 60.f);
 		int minGap = std::max(1, (int)std::ceil(60.f / (float)maxCPS));
-		bool want = flyWant(mode, py, vy, targetY, dead, mode == F_UFO ? false : held, sinceP, minGap);
+		float gravityDirection = p->m_isUpsideDown ? -1.f : 1.f;
+		bool want = flyWant(mode, py * gravityDirection, vy * gravityDirection,
+			targetY * gravityDirection, dead, mode == F_UFO ? false : held, sinceP, minGap);
 		if (mode == F_UFO) {
 			if (want && sinceClick > 0.04f) {
 				justClicked = true;
