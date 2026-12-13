@@ -204,6 +204,11 @@ public:
 			if (holdLeft <= 0.f) setHeld(pl, false);
 		}
 
+		// The trajectory planner is numeric-only: it never creates draw nodes,
+		// sprites, or an on-screen path. Handle only real, currently touchable
+		// standard jump orbs before issuing ordinary movement input.
+		if (activateTouchingOrb(pl, p)) return;
+
 		if (p->m_isShip || p->m_isBird || p->m_isDart) {
 			calibrateFly(p, dt);
 			flyControl(pl, p, px, py, dt);
@@ -283,6 +288,48 @@ private:
 	}
 
 	bool canPress() const { return sincePress >= 1.f / (float)maxCPS; }
+
+	// Standard jump-orb object IDs used by Geometry Dash 2.2081.
+	// Special/custom/dash orbs are intentionally excluded until their
+	// movement effects have their own trajectory models.
+	static bool isSupportedJumpOrb(int id) {
+		switch (id) {
+			case 36:   // yellow
+			case 84:   // blue (gravity)
+			case 141:  // pink
+			case 1022: // red
+			case 1330: // black/drop
+			case 1333: // green (gravity)
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	bool activateTouchingOrb(PlayLayer* pl, PlayerObject* p) {
+		if (!p->m_touchingRings || p->m_controlsDisabled) return false;
+
+		GameObject* target = nullptr;
+		for (auto* orb : CCArrayExt<GameObject*>(p->m_touchingRings)) {
+			if (!orb || !isSupportedJumpOrb(orb->m_objectID)) continue;
+
+			// "No touch" is the editor flag used to create fake/decorative orbs.
+			// Also ignore objects disabled by triggers and rings already used by P1.
+			if (orb->m_isNoTouch || orb->m_isDisabled) continue;
+			if (orb->hasBeenActivatedByPlayer(p)) continue;
+
+			target = orb;
+			break;
+		}
+
+		if (!target || !canPress()) return false;
+
+		// Ensure the orb receives a fresh press edge, even when the previous
+		// movement command was holding the button down.
+		if (held) setHeld(pl, false);
+		click(pl, 0.05f);
+		return true;
+	}
 
 	// releasing is always allowed; pressing obeys the clicks-per-second limit
 	bool setHeld(PlayLayer* pl, bool down) {
