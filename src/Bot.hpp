@@ -179,11 +179,8 @@ private:
 
 	void setHeld(PlayLayer* pl, bool down) {
 		if (down == held) return;
-		if (down) pl->pushButton(1, true);
-		else {
-			pl->releaseButton(1, true);
-			holdLeft = 0.f;
-		}
+		pl->handleButton(down, 1, true);
+		if  (!down) holdLeft = 0.f;
 		held = down;
 	}
 
