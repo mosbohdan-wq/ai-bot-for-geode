@@ -66,6 +66,10 @@ public:
 		obs.clear();
 		bias.clear();
 		pad.clear();
+		unsafeOrbs.clear();
+		pendingOrbKey = 0;
+		pendingOrbObjectID = 0;
+		pendingOrbAge = 99.f;
 		streak.clear();
 		lastDir.clear();
 		jitter.clear();
@@ -127,6 +131,9 @@ public:
 		setHeld(pl, false);
 		if (!enabled) return;
 		beaten = true;
+		pendingOrbKey = 0;
+		pendingOrbObjectID = 0;
+		pendingOrbAge = 99.f;
 		saveBrain();
 		Notification::create(
 			fmt::format("Bot beat the level in {} attempts!", attempts),
@@ -140,6 +147,15 @@ public:
 		if (!enabled) return;
 		auto p = pl->m_player1;
 		bestPercent = std::max(bestPercent, pl->getCurrentPercent());
+		if (pendingOrbKey != 0 && pendingOrbAge <= 2.0f) {
+			// A death shortly after an orb click is evidence that its activation
+			// or resulting route is unsafe. Remember it for later attempts.
+			unsafeOrbs[pendingOrbKey] = true;
+			pendingOrbKey = 0;
+			pendingOrbObjectID = 0;
+			pendingOrbAge = 99.f;
+			saveBrain();
+		}
 		if (!killer) { saveBrain(); return; }
 
 		auto rc = killer->getObjectRect();
@@ -168,6 +184,10 @@ public:
 	void resetBrain() {
 		bias.clear();
 		pad.clear();
+		unsafeOrbs.clear();
+		pendingOrbKey = 0;
+		pendingOrbObjectID = 0;
+		pendingOrbAge = 99.f;
 		streak.clear();
 		lastDir.clear();
 		attempts = 0;
@@ -204,6 +224,14 @@ public:
 			if (holdLeft <= 0.f) setHeld(pl, false);
 		}
 
+		if (pendingOrbKey != 0) {
+			pendingOrbAge += dt;
+			if (pendingOrbAge > 2.0f) {
+				pendingOrbKey = 0;
+				pendingOrbObjectID = 0;
+			}
+		}
+
 		// The trajectory planner is numeric-only: it never creates draw nodes,
 		// sprites, or an on-screen path. Handle only real, currently touchable
 		// standard jump orbs before issuing ordinary movement input.
@@ -227,6 +255,9 @@ private:
 	std::vector<const Obstacle*> planNear;
 	std::unordered_map<int, float> bias;   // grp -> shift in frames (+ = click earlier)
 	std::unordered_map<int, float> pad;    // key -> extra clearance (flying)
+	std::unordered_map<int, bool> unsafeOrbs; // orb key -> caused a recent death
+	int pendingOrbKey = 0, pendingOrbObjectID = 0;
+	float pendingOrbAge = 99.f;
 	std::unordered_map<int, float> jitter; // per attempt
 	std::unordered_map<int, bool> skipped; // per attempt
 	std::unordered_map<int, int> streak, lastDir;
@@ -289,45 +320,87 @@ private:
 
 	bool canPress() const { return sincePress >= 1.f / (float)maxCPS; }
 
-	// Standard jump-orb object IDs used by Geometry Dash 2.2081.
-	// Special/custom/dash orbs are intentionally excluded until their
-	// movement effects have their own trajectory models.
-	static bool isSupportedJumpOrb(int id) {
-		switch (id) {
-			case 36:   // yellow
-			case 84:   // blue (gravity)
-			case 141:  // pink
-			case 1022: // red
-			case 1330: // black/drop
-			case 1333: // green (gravity)
-				return true;
-			default:
-				return false;
+	// The basic jump orbs below have a predictable upward impulse. Gravity,
+	// drop, dash, teleport and custom/group orbs are left alone until their
+	// individual movement effects can be simulated safely.
+	static bool isPredictableJumpOrb(int id) {
+		return id == 36 || id == 141 || id == 1022; // yellow, pink, red
+	}
+
+	static int orbKey(const RingObject* orb) {
+		// m_uniqueID is assigned to each placed level object and remains stable
+		// between attempts; combine it with the object ID for extra separation.
+		return (orb->m_uniqueID * 31) ^ orb->m_objectID;
+	}
+
+	bool orbTrajectorySafe(PlayLayer* pl, PlayerObject* p, RingObject* orb) {
+		// The current simulator models normal-gravity cube/robot arcs. Do not
+		// guess for inverted gravity, platformer mode, or custom trigger orbs.
+		if (p->m_isUpsideDown || p->m_isShip || p->m_isBird || p->m_isDart ||
+			p->m_isBall || p->m_isSpider || p->m_isSwing || pl->m_isPlatformer)
+			return false;
+
+		CCRect pr = p->getObjectRect();
+		float cx = pr.getMidX(), cy = pr.getMidY();
+		float hs = std::clamp(pr.size.width * 0.5f - 2.f, 8.f, 20.f);
+		float vx = speed / 60.f;
+		float look = lerp(220.f, 900.f, t());
+
+		planNear.clear();
+		auto it = std::lower_bound(obs.begin(), obs.end(), cx - 80.f,
+			[](const Obstacle& o, float x) { return o.r.l < x; });
+		for (; it != obs.end() && it->r.l <= cx + hs + look; ++it) {
+			if (it->r.r > cx - 30.f) planNear.push_back(&*it);
 		}
+
+		float impulse = jumpV;
+		if (orb->m_objectID == 141) impulse *= 0.80f; // pink: shorter hop
+		else if (orb->m_objectID == 1022) impulse *= 1.25f; // red: stronger hop
+
+		// A standard orb replaces the current vertical motion with a jump-like
+		// impulse. Simulate the full arc and its landing against nearby objects.
+		const float floorCenter = 90.f + hs;
+		return simJump(cx, cy, hs, vx, 0, floorCenter, impulse,
+			true, pl->m_maxGameplayY);
 	}
 
 	bool activateTouchingOrb(PlayLayer* pl, PlayerObject* p) {
 		if (!p->m_touchingRings || p->m_controlsDisabled) return false;
 
-		GameObject* target = nullptr;
-		for (auto* orb : CCArrayExt<GameObject*>(p->m_touchingRings)) {
-			if (!orb || !isSupportedJumpOrb(orb->m_objectID)) continue;
+		RingObject* target = nullptr;
+		int targetKey = 0;
+		for (auto* object : CCArrayExt<GameObject*>(p->m_touchingRings)) {
+			if (!object || !isPredictableJumpOrb(object->m_objectID)) continue;
+			auto* orb = static_cast<RingObject*>(object);
 
-			// "No touch" is the editor flag used to create fake/decorative orbs.
-			// Also ignore objects disabled by triggers and rings already used by P1.
-			if (orb->m_isNoTouch || orb->m_isDisabled) continue;
+			// Skip decorative/no-touch rings, spawn-only rings, disabled rings,
+			// custom group activators, and rings already activated by P1.
+			if (orb->m_isNoTouch || orb->m_isDisabled || orb->m_isSpawnOnly ||
+				orb->m_activateGroup || orb->m_targetGroupID > 0)
+				continue;
 			if (orb->hasBeenActivatedByPlayer(p)) continue;
 
+			int key = orbKey(orb);
+			if (unsafeOrbs.count(key) && unsafeOrbs[key]) continue;
+
+			// Do not press an orb when the predicted arc intersects a hazard,
+			// clips a solid, or fails to reach a safe landing.
+			if (!orbTrajectorySafe(pl, p, orb)) continue;
+
 			target = orb;
+			targetKey = key;
 			break;
 		}
 
 		if (!target || !canPress()) return false;
 
-		// Ensure the orb receives a fresh press edge, even when the previous
-		// movement command was holding the button down.
+		// Ensure the orb receives a fresh press edge.
 		if (held) setHeld(pl, false);
-		click(pl, 0.05f);
+		if (!click(pl, 0.05f)) return false;
+
+		pendingOrbKey = targetKey;
+		pendingOrbObjectID = target->m_objectID;
+		pendingOrbAge = 0.f;
 		return true;
 	}
 
@@ -342,10 +415,11 @@ private:
 		return true;
 	}
 
-	void click(PlayLayer* pl, float holdTime) {
-		if (!setHeld(pl, true)) return;
+	bool click(PlayLayer* pl, float holdTime) {
+		if (!setHeld(pl, true)) return false;
 		holdLeft = holdTime;
 		sinceClick = 0.f;
+		return true;
 	}
 
 	// learn the real jump from watching our own jumps
@@ -418,7 +492,8 @@ private:
 	}
 
 	// would a jump started after tWait frames of walking be survived?
-	bool simJump(float cx, float cy, float HS, float vxf, int tWait, float groundCy, float launchV = -1.f) const {
+	bool simJump(float cx, float cy, float HS, float vxf, int tWait, float groundCy,
+		float launchV = -1.f, bool useGroundPlane = true, float maxY = 1000000.f) const {
 		float x = cx, y = cy, snap = 0.f;
 		for (int i = 0; i < tWait; i++) {
 			x += vxf;
@@ -431,10 +506,11 @@ private:
 			x += vxf;
 			y += vy - 0.5f * grav;
 			vy -= grav;
+			if (y > maxY) return false;
 			int r = check(x, y, prevB, vy, true, HS, nullptr, snap);
 			if (r == 1) return false;
 			if (r == 2) { y = snap; landed = true; break; }
-			if (y <= groundCy && vy < 0.f) { y = groundCy; landed = true; break; }
+			if (useGroundPlane && y <= groundCy && vy < 0.f) { y = groundCy; landed = true; break; }
 		}
 		if (!landed) return false;
 		for (int k = 0; k < 8; k++) {
@@ -614,7 +690,7 @@ private:
 
 	// lower is better; >= 1e4 means "crashes"
 	float simFly(int mode, float x0, float y0, float vy0, bool held0, float c,
-		float HS, float vxf, float dead) const {
+		float HS, float vxf, float dead, float minY, float maxY) const {
 		float x = x0, y = y0, vy = vy0, cost = 0.f;
 		bool h = held0;
 		int sinceP = (int)(sincePress * 60.f);
@@ -642,6 +718,11 @@ private:
 				y += vy;
 			}
 			x += vxf;
+
+			// Geometry Dash treats leaving the active portal/play-area bounds as
+			// out-of-bounds. Reject a trajectory before choosing that input path.
+			if (y < minY || y > maxY)
+				return 1e5f - f * 100.f + cost;
 
 			for (size_t i = 0; i < planNear.size(); i++) {
 				auto o = planNear[i];
@@ -685,6 +766,9 @@ private:
 		float vxf = speed / 60.f;
 		float vy = (float)p->m_yVelocity;
 		float dead = lerp(18.f, 3.f, t());
+		float minY = pl->getMinPortalY() + HS;
+		float maxY = pl->getMaxPortalY() - HS;
+		if (minY >= maxY) { minY = 90.f + HS; maxY = pl->m_maxGameplayY - HS; }
 
 		retarget -= dt;
 		if (retarget <= 0.f) {
@@ -704,7 +788,7 @@ private:
 
 			float bestC = py, bestCost = 1e9f;
 			auto tryC = [&](float c, float bonus) {
-				float cost = simFly(mode, px, py, vy, held, c, HS, vxf, dead)
+				float cost = simFly(mode, px, py, vy, held, c, HS, vxf, dead, minY, maxY)
 					+ std::abs(c - py) * 0.01f - bonus;
 				if (cost < bestCost) { bestCost = cost; bestC = c; }
 			};
@@ -737,6 +821,7 @@ private:
 		for (auto& [k, v] : pad) s << "p:" << k << ":" << v << ";";
 		for (auto& [k, v] : streak) s << "s:" << k << ":" << v << ";";
 		for (auto& [k, v] : lastDir) s << "d:" << k << ":" << v << ";";
+		for (auto& [k, v] : unsafeOrbs) if (v) s << "u:" << k << ":1;";
 		Mod::get()->setSavedValue<std::string>(fmt::format("brain2_{}", levelID), s.str());
 		Mod::get()->setSavedValue<int>("skill50", skill);
 		Mod::get()->setSavedValue<int>("maxcps", maxCPS);
@@ -756,6 +841,7 @@ private:
 				else if (type == 'p') pad[key] = val;
 				else if (type == 's') streak[key] = (int)val;
 				else if (type == 'd') lastDir[key] = (int)val;
+				else if (type == 'u' && val > 0.5f) unsafeOrbs[key] = true;
 			}
 		}
 	}
