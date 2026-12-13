@@ -9,22 +9,32 @@
 
 using namespace geode::prelude;
 
-// A static thing in the level the bot has to deal with (spike or solid block).
+struct Box { float l, r, b, t; };
+static inline bool boxHit(const Box& a, const Box& o) {
+	return a.l < o.r && a.r > o.l && a.b < o.t && a.t > o.b;
+}
+
 struct Obstacle {
-	CCRect r;
+	Box r;      // full rectangle
+	Box inner;  // smaller real hitbox (hazards)
 	bool hazard;
-	int key; // stable id from position, used to remember lessons per obstacle
+	int key;    // exact id
+	int grp;    // position bucket, lessons are stored per bucket
 };
 
 /*
- * NOT a macro. Nothing is recorded or replayed. Every frame the bot looks
- * at the level ahead of the player and decides whether to click right now.
+ * NOT a macro. Nothing is recorded or replayed.
  *
- * What it learns: for each obstacle that killed it, a small timing
- * correction ("click a bit earlier / later"). Those corrections are
- * adjusted after every death, until the bot gets through.
+ * Every frame the bot SIMULATES the cube physics: "if I jump in 0, 1, 2 ...
+ * frames, do I survive?" It finds the window of safe jump times and clicks
+ * in the middle of it. It also measures its own real jump (height / airtime)
+ * and corrects its physics numbers, so it adapts to speed/size/version.
  *
- * Skill 0..20 changes how well it sees, reacts, aims and learns.
+ * Learning: when it dies on an obstacle it shifts its timing for that spot
+ * earlier or later (steps get bigger if it keeps failing the same way).
+ *
+ * Skill 0..20: vision distance, timing noise, forgetting jumps, click speed,
+ * learning rate and memory.
  */
 class Bot {
 public:
@@ -33,7 +43,6 @@ public:
 		return b;
 	}
 
-	// settings / stats
 	bool enabled = false;
 	int skill = 10;
 	int attempts = 0;
@@ -64,10 +73,19 @@ public:
 		for (auto o : CCArrayExt<GameObject*>(pl->m_objects)) {
 			auto type = o->m_objectType;
 			if (type != GameObjectType::Hazard && type != GameObjectType::Solid) continue;
-			auto r = o->getObjectRect();
-			obs.push_back({r, type == GameObjectType::Hazard, keyOf(r)});
+			auto rc = o->getObjectRect();
+			Obstacle ob;
+			ob.r = {rc.getMinX(), rc.getMaxX(), rc.getMinY(), rc.getMaxY()};
+			ob.hazard = (type == GameObjectType::Hazard);
+			float cxh = (ob.r.l + ob.r.r) * 0.5f, cyh = (ob.r.b + ob.r.t) * 0.5f;
+			float hw = (ob.r.r - ob.r.l) * 0.5f * HAZ_SCALE;
+			float hh = (ob.r.t - ob.r.b) * 0.5f * HAZ_SCALE;
+			ob.inner = {cxh - hw, cxh + hw, cyh - hh, cyh + hh};
+			ob.key = keyOf(ob.r.l, ob.r.b);
+			ob.grp = (int)(ob.r.l / 45.f);
+			obs.push_back(ob);
 		}
-		std::sort(obs.begin(), obs.end(), [](auto& a, auto& b) { return a.r.origin.x < b.r.origin.x; });
+		std::sort(obs.begin(), obs.end(), [](auto& a, auto& b) { return a.r.l < b.r.l; });
 		loadBrain();
 	}
 
@@ -78,9 +96,11 @@ public:
 		sinceClick = 9.f;
 		haveLastX = false;
 		retarget = 0.f;
+		windowOpen = false;
+		elapsed = 0.f;
+		tracking = false;
 		jitter.clear();
 		skipped.clear();
-		// worse players forget part of what they learned between attempts
 		float keep = lerp(0.9f, 1.f, t());
 		for (auto& [k, v] : bias) v *= keep;
 	}
@@ -104,21 +124,22 @@ public:
 		bestPercent = std::max(bestPercent, pl->getCurrentPercent());
 		if (!killer) return;
 
-		int key = keyOf(killer->getObjectRect());
+		auto rc = killer->getObjectRect();
+		int key = keyOf(rc.getMinX(), rc.getMinY());
+		int grp = (int)(rc.getMinX() / 45.f);
 		float lr = lerp(0.25f, 1.f, t());
 
 		if (p->m_isShip || p->m_isBird || p->m_isDart) {
-			// flying: keep more distance from the thing that killed us
 			pad[key] = std::min(40.f, pad[key] + 6.f * lr);
 		} else {
 			float vy = p->m_isUpsideDown ? -p->m_yVelocity : p->m_yVelocity;
-			float step = 0.02f * lr;
-			if (p->m_isOnGround || vy > 0.f) {
-				bias[key] += step; // clicked too late -> click earlier next time
-			} else {
-				bias[key] -= step; // came down onto it -> click later next time
-			}
-			bias[key] = std::clamp(bias[key], -0.15f, 0.25f);
+			int dir = (p->m_isOnGround || vy > 0.f) ? +1 : -1; // +1 = was too late
+			int& s = streak[grp];
+			if (lastDir[grp] == dir) s = std::min(s + 1, 4);
+			else s = 0;
+			lastDir[grp] = dir;
+			float step = 1.0f * lr * (1.f + s);
+			bias[grp] = std::clamp(bias[grp] + dir * step, -14.f, 14.f);
 		}
 		if (attempts % 10 == 0) saveBrain();
 	}
@@ -128,6 +149,8 @@ public:
 	void resetBrain() {
 		bias.clear();
 		pad.clear();
+		streak.clear();
+		lastDir.clear();
 		attempts = 0;
 		bestPercent = 0.f;
 		beaten = false;
@@ -143,11 +166,18 @@ public:
 
 		float px = p->getPositionX();
 		float py = p->getPositionY();
-		float speed = 311.f;
-		if (haveLastX) speed = std::max(100.f, (px - lastX) / dt);
+		if (haveLastX) {
+			float m = (px - lastX) / dt;
+			if (m > 100.f && m < 1500.f) {
+				speed = haveSpeed ? lerp(speed, m, 0.25f) : m;
+				haveSpeed = true;
+			}
+		}
 		lastX = px;
 		haveLastX = true;
 		sinceClick += dt;
+
+		trackJump(p, dt);
 
 		if (holdLeft > 0.f) {
 			holdLeft -= dt;
@@ -155,32 +185,42 @@ public:
 		}
 
 		if (p->m_isShip || p->m_isBird || p->m_isDart) {
-			flyControl(pl, p, px, py, speed, dt);
+			flyControl(pl, p, px, py, dt);
 		} else {
-			jumpControl(pl, p, px, speed);
+			jumpControl(pl, p, dt);
 		}
 	}
 
 private:
+	// tunables
+	static constexpr float HAZ_SCALE = 0.6f;       // real spike hitbox vs. its picture
+	static constexpr float HAZ_PLAYER_HALF = 10.f; // player hitbox vs. hazards
+	static constexpr int HORIZON = 70;             // frames (60/s) it plans ahead
+
 	std::vector<Obstacle> obs;
-	std::unordered_map<int, float> bias;   // key -> click-time correction (seconds)
-	std::unordered_map<int, float> pad;    // key -> extra clearance for flying modes (units)
-	std::unordered_map<int, float> jitter; // per-attempt timing noise
-	std::unordered_map<int, bool> skipped; // per-attempt "forgot to jump"
-	bool held = false;
+	std::vector<const Obstacle*> planNear;
+	std::unordered_map<int, float> bias;   // grp -> shift in frames (+ = click earlier)
+	std::unordered_map<int, float> pad;    // key -> extra clearance (flying)
+	std::unordered_map<int, float> jitter; // per attempt
+	std::unordered_map<int, bool> skipped; // per attempt
+	std::unordered_map<int, int> streak, lastDir;
+	bool held = false, haveLastX = false, haveSpeed = false;
+	bool windowOpen = false, tracking = false;
 	float holdLeft = 0.f, sinceClick = 9.f, lastX = 0.f, retarget = 0.f, targetY = 0.f;
-	bool haveLastX = false;
+	float speed = 311.f, elapsed = 0.f;
+	float jumpV = 11.18f, grav = 0.958f; // self-calibrating cube physics (per 60Hz frame)
+	float jStartY = 0.f, jPeak = 0.f, jFrames = 0.f;
 	int levelID = 0;
 	std::mt19937 rng{std::random_device{}()};
 
 	static float lerp(float a, float b, float t) { return a + (b - a) * std::clamp(t, 0.f, 1.f); }
 	float t() const { return skill / 20.f; }
-	static int keyOf(const CCRect& r) { return (int)r.origin.x * 31 + (int)r.origin.y; }
+	static int keyOf(float x, float y) { return (int)x * 31 + (int)y; }
 
 	void setHeld(PlayLayer* pl, bool down) {
 		if (down == held) return;
 		pl->handleButton(down, 1, true);
-		if  (!down) holdLeft = 0.f;
+		if (!down) holdLeft = 0.f;
 		held = down;
 	}
 
@@ -190,50 +230,161 @@ private:
 		sinceClick = 0.f;
 	}
 
-	// cube / robot / ball / spider: decide WHEN to click
-	void jumpControl(PlayLayer* pl, PlayerObject* p, float px, float speed) {
-		if (!p->m_isOnGround) return;
-		if (sinceClick < lerp(0.25f, 0.f, t())) return; // humans can't click infinitely fast
-
-		CCRect pr = p->getObjectRect();
-		float front = pr.getMaxX();
-		float feet = pr.getMinY();
-		float top = pr.getMaxY();
-		float look = lerp(150.f, 650.f, t()); // how far it can "see"
-
-		auto it = std::lower_bound(obs.begin(), obs.end(), px - 60.f,
-			[](const Obstacle& o, float x) { return o.r.origin.x < x; });
-
-		for (; it != obs.end() && it->r.getMinX() <= front + look; ++it) {
-			float dx = it->r.getMinX() - front;
-			if (dx < -2.f) continue;
-
-			bool relevant;
-			if (it->hazard) relevant = it->r.getMaxY() > feet - 2.f && it->r.getMinY() < top;
-			else relevant = it->r.getMinY() < top - 4.f && it->r.getMaxY() > feet + 6.f; // wall in front
-			if (!relevant) continue;
-
-			// first relevant obstacle only
-			if (!skipped.count(it->key)) {
-				float missProb = std::max(0.f, 0.3f * (1.f - t() / 0.7f));
-				skipped[it->key] = std::bernoulli_distribution(missProb)(rng);
+	// learn the real jump from watching our own jumps
+	void trackJump(PlayerObject* p, float dt) {
+		if (!tracking) return;
+		float y = p->getPositionY();
+		jFrames += dt * 60.f;
+		jPeak = std::max(jPeak, y - jStartY);
+		if (p->m_isOnGround && jFrames > 3.f) {
+			if (std::abs(y - jStartY) < 2.f && jPeak > 20.f && jFrames > 10.f && jFrames < 60.f) {
+				float g = 8.f * jPeak / (jFrames * jFrames);
+				float v = 4.f * jPeak / jFrames;
+				grav = lerp(grav, std::clamp(g, 0.5f, 1.5f), 0.3f);
+				jumpV = lerp(jumpV, std::clamp(v, 6.f, 20.f), 0.3f);
 			}
-			if (skipped[it->key]) return;
-
-			if (!jitter.count(it->key)) {
-				float sigma = lerp(0.05f, 0.f, t());
-				jitter[it->key] = sigma > 0.f ? std::normal_distribution<float>(0.f, sigma)(rng) : 0.f;
-			}
-
-			const float baseLead = 0.10f; // seconds before the obstacle to click
-			float lead = baseLead + bias[it->key] + jitter[it->key];
-			if (dx <= speed * lead) click(pl, p->m_isRobot ? 0.2f : 0.06f);
-			return;
+			tracking = false;
 		}
 	}
 
-	// ship / ufo / wave: decide WHERE to be
-	void flyControl(PlayLayer* pl, PlayerObject* p, float px, float py, float speed, float dt) {
+	// 0 = nothing, 1 = dead, 2 = landed on a block
+	int check(float x, float y, float prevBottom, float vy, bool air, float HS,
+		const Obstacle** killer, float& snapY) const {
+		Box hz{x - HAZ_PLAYER_HALF, x + HAZ_PLAYER_HALF, y - HAZ_PLAYER_HALF, y + HAZ_PLAYER_HALF};
+		Box pb{x - HS, x + HS, y - HS + (air ? 0.f : 4.f), y + HS};
+		bool land = false;
+		for (auto o : planNear) {
+			if (o->hazard) {
+				if (boxHit(hz, o->inner)) {
+					if (killer) *killer = o;
+					return 1;
+				}
+			} else if (boxHit(pb, o->r)) {
+				if (air && vy <= 0.f && prevBottom >= o->r.t - 6.f) {
+					snapY = o->r.t + HS;
+					land = true;
+				} else {
+					if (killer) *killer = o;
+					return 1;
+				}
+			}
+		}
+		return land ? 2 : 0;
+	}
+
+	int walkFrames(float cx, float cy, float HS, float vxf, int& blockerGrp) const {
+		float x = cx, snap = 0.f;
+		const Obstacle* k = nullptr;
+		for (int i = 0; i < HORIZON; i++) {
+			x += vxf;
+			if (check(x, cy, cy - HS, 0.f, false, HS, &k, snap) == 1) {
+				blockerGrp = k ? k->grp : 0;
+				return i;
+			}
+		}
+		return HORIZON;
+	}
+
+	// would a jump started after tWait frames of walking be survived?
+	bool simJump(float cx, float cy, float HS, float vxf, int tWait, float groundCy) const {
+		float x = cx, y = cy, snap = 0.f;
+		for (int i = 0; i < tWait; i++) {
+			x += vxf;
+			if (check(x, y, y - HS, 0.f, false, HS, nullptr, snap) == 1) return false;
+		}
+		float vy = jumpV;
+		bool landed = false;
+		for (int i = 0; i < 80; i++) {
+			float prevB = y - HS;
+			x += vxf;
+			y += vy - 0.5f * grav;
+			vy -= grav;
+			int r = check(x, y, prevB, vy, true, HS, nullptr, snap);
+			if (r == 1) return false;
+			if (r == 2) { y = snap; landed = true; break; }
+			if (y <= groundCy && vy < 0.f) { y = groundCy; landed = true; break; }
+		}
+		if (!landed) return false;
+		for (int k = 0; k < 8; k++) {
+			x += vxf;
+			if (check(x, y, y - HS, 0.f, false, HS, nullptr, snap) == 1) return false;
+		}
+		return true;
+	}
+
+	// cube / robot / ball / spider
+	void jumpControl(PlayLayer* pl, PlayerObject* p, float dt) {
+		if (!p->m_isOnGround) { windowOpen = false; return; }
+		if (sinceClick < lerp(0.25f, 0.f, t())) return;
+
+		CCRect pr = p->getObjectRect();
+		float cx = pr.getMidX(), cy = pr.getMidY();
+		float HS = std::clamp(pr.size.width * 0.5f - 2.f, 8.f, 20.f);
+		float vxf = speed / 60.f;
+		float look = lerp(150.f, 650.f, t());
+
+		planNear.clear();
+		auto it = std::lower_bound(obs.begin(), obs.end(), cx - 200.f,
+			[](const Obstacle& o, float x) { return o.r.l < x; });
+		for (; it != obs.end() && it->r.l <= cx + HS + look; ++it) {
+			if (it->r.r > cx - 40.f) planNear.push_back(&*it);
+		}
+
+		int grp = 0;
+		int W = walkFrames(cx, cy, HS, vxf, grp);
+		if (W >= HORIZON) { windowOpen = false; return; }
+
+		auto doJump = [&]() {
+			click(pl, p->m_isRobot ? 0.2f : 0.06f);
+			windowOpen = false;
+			elapsed = 0.f;
+			if (!p->m_isRobot) {
+				tracking = true;
+				jStartY = p->getPositionY();
+				jPeak = 0.f;
+				jFrames = 0.f;
+			}
+		};
+
+		// human mistakes: sometimes forgets this obstacle completely
+		if (!skipped.count(grp)) {
+			float missProb = std::max(0.f, 0.3f * (1.f - t() / 0.7f));
+			skipped[grp] = std::bernoulli_distribution(missProb)(rng);
+		}
+		if (skipped[grp]) return;
+
+		// which jump times are survivable?
+		std::vector<char> ok(W, 0);
+		int last = -1;
+		for (int tt = 0; tt < W; tt++) {
+			ok[tt] = simJump(cx, cy, HS, vxf, tt, cy) ? 1 : 0;
+			if (ok[tt]) last = tt;
+		}
+
+		if (last < 0) { // no safe jump exists: jump at the last moment and hope
+			if (W <= 6) doJump();
+			return;
+		}
+
+		int a = last; // start of the safe window that ends at the last safe moment
+		while (a > 0 && ok[a - 1]) a--;
+		if (a > 0) { windowOpen = false; return; } // window hasn't opened yet
+
+		if (!windowOpen) { windowOpen = true; elapsed = 0.f; }
+		else elapsed += dt * 60.f;
+
+		if (!jitter.count(grp)) {
+			float sigma = lerp(6.f, 0.f, t());
+			jitter[grp] = sigma > 0.f ? std::normal_distribution<float>(0.f, sigma)(rng) : 0.f;
+		}
+		float shift = bias[grp] + jitter[grp];
+
+		// click in the middle of the window (shifted by what it learned)
+		if (last == 0 || elapsed + shift >= (float)last) doJump();
+	}
+
+	// ship / ufo / wave
+	void flyControl(PlayLayer* pl, PlayerObject* p, float px, float py, float dt) {
 		retarget -= dt;
 		if (retarget <= 0.f) {
 			retarget = lerp(0.25f, 0.02f, t());
@@ -254,9 +405,11 @@ private:
 
 	float pickTargetY(float px, float py, float win) {
 		std::vector<const Obstacle*> nearObs;
-		auto it = std::lower_bound(obs.begin(), obs.end(), px - 40.f,
-			[](const Obstacle& o, float x) { return o.r.origin.x < x; });
-		for (; it != obs.end() && it->r.getMinX() <= px + win; ++it) nearObs.push_back(&*it);
+		auto it = std::lower_bound(obs.begin(), obs.end(), px - 200.f,
+			[](const Obstacle& o, float x) { return o.r.l < x; });
+		for (; it != obs.end() && it->r.l <= px + win; ++it) {
+			if (it->r.r > px - 15.f) nearObs.push_back(&*it);
+		}
 
 		const float hh = 18.f;
 		float best = py, bestCost = 1e9f;
@@ -264,8 +417,7 @@ private:
 			bool free = true;
 			for (auto o : nearObs) {
 				float extra = pad.count(o->key) ? pad[o->key] : 0.f;
-				if (o->r.getMaxX() > px - 15.f &&
-					o->r.getMinY() < c + hh + extra && o->r.getMaxY() > c - hh - extra) {
+				if (o->r.b < c + hh + extra && o->r.t > c - hh - extra) {
 					free = false;
 					break;
 				}
@@ -285,12 +437,12 @@ private:
 		std::ostringstream s;
 		for (auto& [k, v] : bias) s << "b:" << k << ":" << v << ";";
 		for (auto& [k, v] : pad) s << "p:" << k << ":" << v << ";";
-		Mod::get()->setSavedValue<std::string>(fmt::format("brain_{}", levelID), s.str());
+		Mod::get()->setSavedValue<std::string>(fmt::format("brain2_{}", levelID), s.str());
 		Mod::get()->setSavedValue<int>("skill", skill);
 	}
 
 	void loadBrain() {
-		auto str = Mod::get()->getSavedValue<std::string>(fmt::format("brain_{}", levelID), "");
+		auto str = Mod::get()->getSavedValue<std::string>(fmt::format("brain2_{}", levelID), "");
 		std::stringstream ss(str);
 		std::string item;
 		while (std::getline(ss, item, ';')) {
