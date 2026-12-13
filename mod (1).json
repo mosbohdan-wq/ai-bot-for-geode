@@ -1,0 +1,15 @@
+{
+	"geode": "5.0.0",
+	"gd": {
+		"win": "2.2081",
+		"android": "2.2081",
+		"mac": "2.2081",
+		"ios": "2.2081"
+	},
+	"id": "yourname.ai-player",
+	"name": "AI Player",
+	"version": "v0.1.0",
+	"developer": "yourname",
+	"description": "An AI that plays levels by itself, learns from its deaths and has a skill level from 0 to 20.",
+	"tags": ["gameplay", "utility"]
+}
