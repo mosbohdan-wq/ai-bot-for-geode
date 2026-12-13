@@ -27,10 +27,10 @@ protected:
 		m_skillLabel = addText("", "bigFont.fnt", 0.6f, {cx, h - 55});
 		auto skillSlider = Slider::create(this, menu_selector(BotPopup::onSkill), 0.8f);
 		skillSlider->setPosition({cx, h - 83});
-		skillSlider->setValue(bot.skill / 20.f);
+		skillSlider->setValue(bot.skill / 50.f);
 		m_mainLayer->addChild(skillSlider);
 		addText("0 Noob", "goldFont.fnt", 0.5f, {cx - 80, h - 103});
-		addText("20 Pro", "goldFont.fnt", 0.5f, {cx + 80, h - 103});
+		addText("50 Legendary", "goldFont.fnt", 0.5f, {cx + 80, h - 103});
 
 		// --- clicks per second slider ---
 		m_cpsLabel = addText("", "bigFont.fnt", 0.5f, {cx, h - 135});
@@ -76,8 +76,8 @@ protected:
 
 	void onSkill(CCObject* sender) {
 		float v = static_cast<SliderThumb*>(sender)->getValue();
-		Bot::get().skill = std::clamp((int)std::round(v * 20.f), 0, 20);
-		Mod::get()->setSavedValue<int>("skill", Bot::get().skill);
+		Bot::get().skill = std::clamp((int)std::round(v * 50.f), 0, 50);
+		Mod::get()->setSavedValue<int>("skill50", Bot::get().skill);
 		refresh();
 	}
 
